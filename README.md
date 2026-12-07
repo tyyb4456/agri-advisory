@@ -33,7 +33,7 @@ The system has four independent processing tracks:
 | Track | Description | Latency |
 |---|---|---|
 | **WhatsApp photo inference** | Farmer sends image → disease diagnosis → reply | < 30s |
-| **Async advisory generation** | LangGraph + Gemini 2.5 Flash pipeline | 10–30s |
+| **Conversational advisory** | LangChain tool-calling agent (create_agent) + Gemini | 10–30s |
 | **Scheduled batch jobs** | Satellite pulls, weather refresh, weekly reports | Nightly / Weekly |
 | **REST API** | Serves the React dashboard for extension workers | < 200ms |
 
@@ -47,25 +47,23 @@ WhatsApp Cloud API
        ▼
 FastAPI Webhook Handler
        │
-       ├─── Onboarding State Machine (Redis sessions)
-       │
        └─── Celery Task Queue (Redis broker)
                    │
                    ▼
-         LangGraph Advisory Pipeline
-         ┌─────────────────────────────┐
-         │ fetch_image_bytes           │
-         │ analyze_image_for_disease   │  ← Gemini Vision
-         │ extract_disease_hint        │
-         │ generate_advisory           │  ← Gemini 2.5 Flash
-         │ finalize_response           │
-         └─────────────────────────────┘
+        LangChain create_agent (reasoning + tool loop)
+        ┌─────────────────────────────────────┐
+        │ get_farmer_profile                  │
+        │ analyze_crop_photo    ← Gemini Vision│
+        │ get_weather_and_field_health         │
+        │ save_farmer_profile   ← onboarding   │
+        │ save_field_location                  │
+        └─────────────────────────────────────┘
                    │
                    ▼
-          PostgreSQL (advisory_requests)
+        PostgreSQL (farmers, fields, advisory_requests)
                    │
                    ▼
-          WhatsApp reply to farmer
+        WhatsApp reply to farmer
 
 Celery Beat (Scheduled)
   ├── Nightly: update_field_health_snapshots (Open-Meteo weather + NDVI estimation)
@@ -84,8 +82,8 @@ React Frontends
 - [FastAPI](https://fastapi.tiangolo.com/) — async REST API
 - [SQLAlchemy](https://www.sqlalchemy.org/) (async) + [PostgreSQL](https://www.postgresql.org/) with PostGIS
 - [Alembic](https://alembic.sqlalchemy.org/) — database migrations
-- [Celery](https://docs.celeryq.dev/) + [Redis](https://redis.io/) — task queue and beat scheduler
-- [LangGraph](https://langchain-ai.github.io/langgraph/) — AI advisory pipeline
+- [Celery](https://docs.celeryq.dev/) + [Redis](https://redis.io/) — task queue, beat scheduler, and conversation memory
+- [LangChain agents](https://docs.langchain.com/oss/python/langchain/agents) — tool-calling agent runtime on [LangGraph](https://langchain-ai.github.io/langgraph/)
 - [Google Gemini 2.5 Flash](https://ai.google.dev/) — vision + text LLM
 - [Open-Meteo](https://open-meteo.com/) — free weather API (no key required)
 
@@ -128,10 +126,9 @@ agri_advisory/
 │   │   ├── security.py            # JWT + bcrypt
 │   │   └── dependencies.py        # DB session, auth, Redis
 │   ├── services/
-│   │   ├── advisory_agent.py      # LangGraph pipeline
+│   │   ├── advisory_agent.py      # Tool-calling conversational agent
 │   │   ├── satellite.py           # Open-Meteo + NDVI estimation
-│   │   ├── whatsapp.py            # WhatsApp Cloud API client
-│   │   └── onboarding.py          # WhatsApp onboarding state machine
+│   │   └── whatsapp.py            # WhatsApp Cloud API client
 │   ├── tasks/
 │   │   ├── celery_app.py          # Celery + Beat config
 │   │   ├── advisory_tasks.py      # Async advisory generation
@@ -386,24 +383,25 @@ Then in the Meta Developer Console:
 
 ## How the AI Pipeline Works
 
-When a farmer sends a WhatsApp message or uploads a photo through the portal, the request goes through a **LangGraph state machine**:
+When a farmer sends a WhatsApp message or uploads a photo through the portal, the request is handled by a **LangChain tool-calling agent** (`create_agent`) running on LangGraph:
 
 ```
-fetch_image_bytes
+Farmer message (text / photo / location)
        │
        ▼
-analyze_image_for_disease    ← Gemini Vision JSON diagnosis
+Agent reads the turn and decides which tools to call
+       │
+       ├── get_farmer_profile            → is this a new farmer?
+       ├── save_farmer_profile           → conversational onboarding
+       ├── analyze_crop_photo            → Gemini Vision JSON diagnosis
+       ├── get_weather_and_field_health  → Open-Meteo + NDVI estimate
+       └── save_field_location           → WhatsApp live location
        │
        ▼
-extract_disease_hint         ← Falls back to keyword matching if no image
-       │
-       ▼
-generate_advisory            ← Gemini generates bilingual Urdu/English advice
-       │
-    ┌──┴──┐
-    │     │
-fallback  finalize_response
+Gemini writes the bilingual Urdu/English reply
 ```
+
+There is no fixed node-by-node graph and no separate onboarding questionnaire. The agent reasons about each message, asks only the questions it still needs, and calls tools to read or write farmer state. Conversation history is stored in Redis per phone number so multi-turn chats work across Celery workers.
 
 The advisory prompt injects structured farmer context (crop type, field size, soil, NDVI score, current weather) so responses are specific enough to act on — product names, dosages, timings — not generic advice.
 
@@ -416,7 +414,7 @@ The project follows a phased approach:
 | Phase | Focus | Status |
 |---|---|---|
 | **Phase 1** | End-to-end: WhatsApp → Celery → inference → reply | ✅ Complete |
-| **Phase 2** | LangGraph advisory agent, RAG knowledge base, React dashboard | ✅ Complete |
+| **Phase 2** | LangChain `create_agent` advisory agent, RAG knowledge base, React dashboard | ✅ Complete |
 | **Phase 3** | Satellite NDVI pipeline, Celery Beat, weather integration | ✅ Complete |
 | **Phase 4** | Sentry, Prometheus metrics, structured logging, HTTPS, rate limiting | 🔜 Ongoing |
 

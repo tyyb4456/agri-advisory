@@ -6,10 +6,9 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-WHATSAPP_API_URL = (
-    f"https://graph.facebook.com/v19.0/"
-    f"{settings.WHATSAPP_PHONE_NUMBER_ID}/messages"
-)
+GRAPH_URL = "https://graph.facebook.com/v25.0"
+
+WHATSAPP_API_URL = f"{GRAPH_URL}/{settings.WHATSAPP_PHONE_NUMBER_ID}/messages"
 
 HEADERS = {
     "Authorization": f"Bearer {settings.WHATSAPP_TOKEN}",
@@ -113,7 +112,7 @@ def extract_message_from_payload(payload: dict) -> dict | None:
             image_id  = msg.get("image", {}).get("id")
             caption   = msg.get("image", {}).get("caption")   # optional
             # Store as Graph API endpoint; advisory_agent fetches bytes with token
-            image_url = f"https://graph.facebook.com/v19.0/{image_id}"
+            image_url = f"{GRAPH_URL}/{image_id}"
             return {
                 "message_id":  message_id,
                 "from_number": from_number,

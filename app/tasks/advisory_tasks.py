@@ -16,9 +16,14 @@ sync_engine = create_engine(
 
 
 @celery_app.task(bind=True, max_retries=3, queue="advisory")
-def process_advisory_request(self, advisory_request_id: str):
+def process_advisory_request(
+    self,
+    advisory_request_id: str,
+    latitude: float | None = None,
+    longitude: float | None = None,
+):
     """
-    Process one advisory request end-to-end.
+    Process one advisory request end-to-end through the conversational agent.
 
     Status machine:
         pending → processing → completed  (image_b64 cleared here + by DB trigger)
@@ -29,9 +34,7 @@ def process_advisory_request(self, advisory_request_id: str):
     the blob is guaranteed gone regardless of which code path ran.
     """
     from app.models.advisory import AdvisoryRequest, AdvisoryStatus
-    from app.models.farmer import Farmer
-    from app.models.field import Field
-    from app.services.advisory_agent import run_advisory_pipeline
+    from app.services.advisory_agent import run_agent_turn
 
     try:
         logger.info(
@@ -64,35 +67,18 @@ def process_advisory_request(self, advisory_request_id: str):
                 )
             ).scalar_one_or_none()
 
-            farmer = db.execute(
-                select(Farmer).where(
-                    Farmer.phone_number == advisory.farmer_phone
-                )
-            ).scalar_one_or_none()
+            if not advisory:
+                logger.error(f"Advisory {advisory_request_id} not found")
+                return
 
-            field = db.execute(
-                select(Field)
-                .where(
-                    Field.farmer_phone == advisory.farmer_phone,
-                    Field.is_active == True,
-                )
-                .order_by(Field.created_at.desc())
-            ).scalar_one_or_none()
-
-            response = run_advisory_pipeline(
-                request_id=advisory_request_id,
-                farmer_phone=advisory.farmer_phone,
-                query_text=advisory.query_text,
+            response = run_agent_turn(
+                phone=advisory.farmer_phone,
+                text=advisory.query_text,
                 image_url=advisory.image_url,
                 image_b64=advisory.image_b64,
                 image_media_type=advisory.image_media_type,
-                farmer_name=farmer.name if farmer else None,
-                crop_type=field.crop_type if field else None,
-                area_ha=field.area_ha if field else None,
-                soil_type=field.soil_type if field else None,
-                irrigation_method=field.irrigation_method if field else None,
-                district=farmer.district if farmer else None,
-                ndvi_score=field.ndvi_score if field else None,
+                latitude=latitude,
+                longitude=longitude,
             )
 
             advisory.status       = AdvisoryStatus.completed
@@ -138,6 +124,50 @@ def process_advisory_request(self, advisory_request_id: str):
                 f"Retrying advisory {advisory_request_id} in {countdown}s"
             )
             raise self.retry(exc=exc, countdown=countdown)
+
+
+@celery_app.task(bind=True, max_retries=2, queue="advisory")
+def process_whatsapp_message(
+    self,
+    phone: str,
+    text: str | None = None,
+    image_url: str | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
+):
+    """
+    Run one agent turn for a farmer who is not registered yet.
+
+    Onboarding happens inside the conversation, so there is no advisory row to
+    update here. Once the agent saves the profile, later messages take the
+    registered/advisory path.
+    """
+    from app.services.advisory_agent import run_agent_turn
+
+    try:
+        response = run_agent_turn(
+            phone=phone,
+            text=text,
+            image_url=image_url,
+            latitude=latitude,
+            longitude=longitude,
+        )
+        _send_whatsapp_reply(phone, response)
+        return {"status": "completed", "phone": phone}
+
+    except Exception as exc:
+        logger.error(
+            f"WhatsApp agent turn failed for {phone} "
+            f"(attempt {self.request.retries + 1}/{self.max_retries + 1}): {exc}"
+        )
+        if self.request.retries >= self.max_retries:
+            _send_whatsapp_reply(
+                phone,
+                "معذرت، ابھی سسٹم مصروف ہے۔ دوبارہ کوشش کریں۔\n\n"
+                "Sorry, the system is busy. Please try again shortly.",
+            )
+            return {"status": "failed", "phone": phone}
+        raise self.retry(exc=exc, countdown=30 * (2 ** self.request.retries))
 
 
 @celery_app.task(bind=True, max_retries=2)

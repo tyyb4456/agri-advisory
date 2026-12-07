@@ -9,7 +9,7 @@ class Settings(BaseSettings):
     WHATSAPP_TOKEN: str = ""
     WHATSAPP_PHONE_NUMBER_ID: str = ""
     WHATSAPP_VERIFY_TOKEN: str = ""
-    # Redis — used for Celery broker AND onboarding sessions
+    # Redis — used for Celery broker AND agent conversation history
     # Default matches docker-compose; override in .env for production
     REDIS_URL: str = "redis://localhost:6379/0"
 

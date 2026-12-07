@@ -2,12 +2,13 @@
 """
 WhatsApp webhook — single entry point for all farmer messages.
 
-Routing logic per incoming message:
-  1. Parse payload → normalised message dict
-  2. Idempotency check on message_id
-  3. Does the farmer have an active onboarding session?  OR  is not yet registered?
-       YES  →  onboarding state machine (handle_onboarding)
-       NO   →  advisory pipeline (process_advisory_request Celery task)
+Every message is handled by the same conversational agent. The agent decides
+whether the farmer needs onboarding or an advisory, and calls tools to read or
+write the profile, inspect crop photos, and fetch weather/field health.
+
+Routing here is only about storage:
+  - unregistered farmer → run an agent turn without creating an AdvisoryRequest
+  - registered farmer   → persist an AdvisoryRequest, then run an agent turn
 """
 
 import logging
@@ -18,13 +19,12 @@ from sqlalchemy import select
 from app.core.dependencies import get_db, get_redis
 from app.core.config import settings
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
-from app.services.whatsapp import extract_message_from_payload, send_whatsapp_message
-from app.services.onboarding import (
-    get_session,
-    is_farmer_registered,
-    handle_onboarding,
+from app.models.farmer import Farmer
+from app.services.whatsapp import extract_message_from_payload
+from app.tasks.advisory_tasks import (
+    process_advisory_request,
+    process_whatsapp_message,
 )
-from app.tasks.advisory_tasks import process_advisory_request
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -97,54 +97,47 @@ async def receive_whatsapp(
     msg_type     = message.get("type", "text")   # "text" | "image" | "location"
 
     # ── 2. Idempotency ────────────────────────────────────────
+    # Redis guard covers messages that never create an AdvisoryRequest
+    # (unregistered farmers). The DB check still protects advisories.
+    dedupe_key = f"whatsapp:processed:{message_id}"
+    if not await redis.set(dedupe_key, "1", nx=True, ex=86400):
+        return {"status": "ok", "note": "already processed"}
+
     existing = await db.execute(
         select(AdvisoryRequest).where(AdvisoryRequest.message_id == message_id)
     )
     if existing.scalar_one_or_none():
         return {"status": "ok", "note": "already processed"}
 
-    # ── 3. Route: onboarding vs advisory ─────────────────────
-    session    = await get_session(redis, farmer_phone)
-    registered = await is_farmer_registered(db, farmer_phone)
+    # ── 3. One agent handles onboarding and advice ────────────
+    registered = await db.scalar(
+        select(Farmer.id).where(
+            Farmer.phone_number == farmer_phone,
+            Farmer.is_active == True,
+        )
+    )
 
-    # Send to onboarding if:
-    #   a) farmer not in DB yet, OR
-    #   b) farmer has an active onboarding session (mid-flow)
-    needs_onboarding = (not registered) or (session is not None)
-
-    if needs_onboarding:
-        reply, completed = await handle_onboarding(
+    if not registered:
+        process_whatsapp_message.delay(
             phone=farmer_phone,
             text=text,
-            redis=redis,
-            db=db,
+            image_url=image_url,
             latitude=latitude,
             longitude=longitude,
-            msg_type=msg_type,
         )
-        await send_whatsapp_message(farmer_phone, reply)
-        return {
-            "status":    "ok",
-            "flow":      "onboarding",
-            "completed": completed,
-        }
+        return {"status": "ok", "flow": "chat"}
 
-    # ── Advisory path ─────────────────────────────────────────
-    # Location messages from registered farmers don't make sense
-    # as advisory queries — ignore them gracefully.
+    # Location messages from registered farmers are passed to the agent so it
+    # can save the field location and acknowledge it.
     if msg_type == "location":
-        await send_whatsapp_message(
-            farmer_phone,
-            "شکریہ! آپ کی location موصول ہوئی۔\n"
-            "فصل کے بارے میں مشورے کے لیے تصویر یا سوال بھیجیں۔\n\n"
-            "_Thanks! For crop advice, please send a photo or ask a question._"
-        )
-        return {"status": "ok", "flow": "location_ignored"}
+        query_text = f"[Farmer shared live location: {latitude}, {longitude}]"
+    else:
+        query_text = text or None
 
     advisory = AdvisoryRequest(
         farmer_phone=farmer_phone,
         message_id=message_id,
-        query_text=text or None,
+        query_text=query_text,
         image_url=image_url,
         channel="whatsapp",
         status=AdvisoryStatus.pending,
@@ -153,7 +146,11 @@ async def receive_whatsapp(
     await db.commit()
     await db.refresh(advisory)
 
-    process_advisory_request.delay(str(advisory.id))
+    process_advisory_request.delay(
+        str(advisory.id),
+        latitude=latitude,
+        longitude=longitude,
+    )
 
     return {
         "status":      "ok",

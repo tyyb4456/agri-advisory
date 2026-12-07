@@ -1,128 +1,235 @@
 # app/services/advisory_agent.py
+"""
+Conversational agronomy agent.
 
-import logging
+This module replaces the old fixed LangGraph node pipeline. Each incoming
+WhatsApp/web message is handled by a tool-calling LangChain agent that reasons
+about which tools to call for that turn. The agent also owns farmer onboarding:
+instead of a separate questionnaire state machine, it collects profile details
+in the chat and calls the ``save_farmer_profile`` tool when it has enough
+information.
+
+Conversation state is kept in Redis (keyed by phone number) so that turns can
+be processed by any Celery worker and survive restarts.
+"""
+
 import base64
-import httpx
-from typing import TypedDict, Optional
-from langgraph.graph import StateGraph, END
-from langchain.chat_models import init_chat_model
-from langchain_core.messages import HumanMessage, SystemMessage
-from app.core.config import settings
+import json
+import logging
+from typing import Optional
 
+import httpx
+import redis as redis_lib
+from dotenv import load_dotenv
+from langchain.agents import create_agent
+from langchain.chat_models import init_chat_model
+from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.tools import tool
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.models.farmer import Farmer
+from app.models.field import Field
+from app.services.satellite import estimate_ndvi, get_weather_for_field
+
+load_dotenv()
 logger = logging.getLogger(__name__)
 
-from dotenv import load_dotenv
-load_dotenv()
+# ── Model / agent configuration ───────────────────────────────
+MODEL_SPEC = "google_genai:gemini-4-hydrogen"
 
-# ── State schema ──────────────────────────────────────────────
-class AdvisoryState(TypedDict):
-    request_id: str
-    farmer_phone: str
-    query_text: Optional[str]
-    image_url: Optional[str]
-    image_b64: Optional[str]          # base64-encoded image bytes (populated by fetch node)
-    image_media_type: Optional[str]   # e.g. "image/jpeg"
-    # Farmer & field context — injected before graph runs
-    farmer_name: Optional[str]
-    crop_type: Optional[str]
-    area_ha: Optional[float]
-    soil_type: Optional[str]
-    irrigation_method: Optional[str]
-    district: Optional[str]
-    ndvi_score: Optional[float]
-    # Computed
-    disease_hint: Optional[str]
-    vision_diagnosis: Optional[dict]  # {disease, confidence, severity, description}
-    advisory_draft: Optional[str]
-    final_response: Optional[str]
-    error: Optional[str]
+llm = init_chat_model(MODEL_SPEC)
 
-# ── LLM client ────────────────────────────────────────────────
-llm = init_chat_model("google_genai:gemini-2.5-flash")
+sync_engine = create_engine(
+    settings.DATABASE_URL.replace("postgresql+asyncpg", "postgresql+psycopg2")
+)
+
+redis_client = redis_lib.Redis.from_url(settings.REDIS_URL, decode_responses=True)
+
+HISTORY_TTL = 60 * 60 * 24 * 7   # 7 days
+HISTORY_LIMIT = 40               # keep last 20 user/assistant pairs
 
 
-# ── Node 0: fetch image bytes ─────────────────────────────────
-def fetch_image_bytes(state: AdvisoryState) -> AdvisoryState:
-    """
-    If the message has an image_url (WhatsApp Graph API URL),
-    fetch the actual bytes and base64-encode them for vision analysis.
-    """
-    image_url = state.get("image_url")
+# ── Conversation memory ───────────────────────────────────────
+
+def _history_key(phone: str) -> str:
+    return f"whatsapp:history:{phone}"
+
+
+def load_history(phone: str) -> list:
+    """Load prior turns from Redis. Returns [] if Redis is unavailable."""
+    try:
+        raw = redis_client.lrange(_history_key(phone), 0, -1)
+    except Exception as exc:
+        logger.warning(f"Could not load history for {phone}: {exc}")
+        return []
+
+    messages = []
+    for item in raw:
+        try:
+            entry = json.loads(item)
+        except (TypeError, ValueError):
+            continue
+        content = entry.get("content") or ""
+        if entry.get("role") == "human":
+            messages.append(HumanMessage(content=content))
+        elif entry.get("role") == "ai":
+            messages.append(AIMessage(content=content))
+    return messages
+
+
+def save_history(phone: str, human_text: str, ai_text: str):
+    """Append one exchange to Redis and trim to the recent window."""
+    key = _history_key(phone)
+    try:
+        pipe = redis_client.pipeline()
+        pipe.rpush(
+            key,
+            json.dumps({"role": "human", "content": human_text}, ensure_ascii=False),
+            json.dumps({"role": "ai", "content": ai_text}, ensure_ascii=False),
+        )
+        pipe.ltrim(key, -HISTORY_LIMIT, -1)
+        pipe.expire(key, HISTORY_TTL)
+        pipe.execute()
+    except Exception as exc:
+        logger.warning(f"Could not save history for {phone}: {exc}")
+
+
+def _location_key(phone: str) -> str:
+    return f"whatsapp:location:{phone}"
+
+
+def _save_pending_location(phone: str, latitude: float, longitude: float):
+    """Remember a shared location until the profile/field is saved."""
+    try:
+        redis_client.setex(
+            _location_key(phone),
+            HISTORY_TTL,
+            json.dumps({"latitude": latitude, "longitude": longitude}),
+        )
+    except Exception as exc:
+        logger.warning(f"Could not save pending location for {phone}: {exc}")
+
+
+def _load_pending_location(phone: str) -> tuple[Optional[float], Optional[float]]:
+    try:
+        raw = redis_client.get(_location_key(phone))
+        if raw:
+            data = json.loads(raw)
+            return data.get("latitude"), data.get("longitude")
+    except Exception as exc:
+        logger.warning(f"Could not load pending location for {phone}: {exc}")
+    return None, None
+
+
+def _clear_pending_location(phone: str):
+    try:
+        redis_client.delete(_location_key(phone))
+    except Exception as exc:
+        logger.warning(f"Could not clear pending location for {phone}: {exc}")
+
+
+# ── Helpers ───────────────────────────────────────────────────
+
+def _content_to_text(content) -> str:
+    """Gemini via langchain-google-genai may return content blocks, not a str."""
+    if isinstance(content, str):
+        return content
+    parts = []
+    for block in content or []:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            parts.append(block.get("text", ""))
+    return "".join(parts)
+
+
+def _load_profile(phone: str) -> Optional[dict]:
+    """Return the farmer + active field as a plain dict, or None."""
+    with Session(sync_engine) as db:
+        farmer = db.execute(
+            select(Farmer).where(
+                Farmer.phone_number == phone,
+                Farmer.is_active == True,
+            )
+        ).scalar_one_or_none()
+        if not farmer:
+            return None
+
+        field = db.execute(
+            select(Field)
+            .where(Field.farmer_phone == phone, Field.is_active == True)
+            .order_by(Field.created_at.desc())
+        ).scalars().first()
+
+        return {
+            "phone": farmer.phone_number,
+            "name": farmer.name,
+            "district": farmer.district,
+            "village": farmer.village,
+            "preferred_language": farmer.preferred_language,
+            "crop_type": field.crop_type if field else None,
+            "area_ha": field.area_ha if field else None,
+            "soil_type": field.soil_type if field else None,
+            "irrigation_method": field.irrigation_method if field else None,
+            "latitude": field.latitude if field else None,
+            "longitude": field.longitude if field else None,
+            "ndvi_score": field.ndvi_score if field else None,
+        }
+
+
+def _fetch_image_bytes(
+    image_url: Optional[str],
+    image_b64: Optional[str],
+    media_type: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """Return (base64, media_type) for the current message image."""
+    if image_b64:
+        return image_b64, media_type or "image/jpeg"
     if not image_url:
-        return state
+        return None, None
 
-    # If already base64 (passed directly), skip
-    if state.get("image_b64"):
-        return state
+    if "graph.facebook.com" in image_url and settings.WHATSAPP_TOKEN:
+        with httpx.Client(timeout=15.0) as client:
+            meta_resp = client.get(
+                image_url,
+                headers={"Authorization": f"Bearer {settings.WHATSAPP_TOKEN}"},
+            )
+            meta_resp.raise_for_status()
+            cdn_url = meta_resp.json().get("url", image_url)
 
-    try:
-        headers = {}
-        # WhatsApp Graph API images require auth token
-        if "graph.facebook.com" in image_url and settings.WHATSAPP_TOKEN:
-            # First call gets the actual CDN URL
-            with httpx.Client(timeout=15.0) as client:
-                meta_resp = client.get(
-                    image_url,
-                    headers={"Authorization": f"Bearer {settings.WHATSAPP_TOKEN}"},
-                )
-                meta_resp.raise_for_status()
-                meta = meta_resp.json()
-                cdn_url = meta.get("url", image_url)
+            img_resp = client.get(
+                cdn_url,
+                headers={"Authorization": f"Bearer {settings.WHATSAPP_TOKEN}"},
+            )
+            img_resp.raise_for_status()
+            img_bytes = img_resp.content
+            content_type = img_resp.headers.get("content-type", "image/jpeg")
+    else:
+        with httpx.Client(timeout=15.0) as client:
+            img_resp = client.get(image_url)
+            img_resp.raise_for_status()
+            img_bytes = img_resp.content
+            content_type = img_resp.headers.get("content-type", "image/jpeg")
 
-                # Second call downloads the image
-                img_resp = client.get(
-                    cdn_url,
-                    headers={"Authorization": f"Bearer {settings.WHATSAPP_TOKEN}"},
-                )
-                img_resp.raise_for_status()
-                img_bytes = img_resp.content
-                content_type = img_resp.headers.get("content-type", "image/jpeg")
-        else:
-            # Direct URL (e.g. from tests or S3)
-            with httpx.Client(timeout=15.0) as client:
-                img_resp = client.get(image_url)
-                img_resp.raise_for_status()
-                img_bytes = img_resp.content
-                content_type = img_resp.headers.get("content-type", "image/jpeg")
+    if "png" in content_type:
+        media_type = "image/png"
+    elif "webp" in content_type:
+        media_type = "image/webp"
+    else:
+        media_type = "image/jpeg"
 
-        b64 = base64.b64encode(img_bytes).decode("utf-8")
-        # Normalise content-type
-        if "jpeg" in content_type or "jpg" in content_type:
-            media_type = "image/jpeg"
-        elif "png" in content_type:
-            media_type = "image/png"
-        elif "webp" in content_type:
-            media_type = "image/webp"
-        else:
-            media_type = "image/jpeg"
-
-        logger.info(f"Image fetched for request {state['request_id']}: {len(img_bytes)} bytes")
-        return {**state, "image_b64": b64, "image_media_type": media_type}
-
-    except Exception as e:
-        logger.error(f"Image fetch failed for {state['request_id']}: {e}")
-        # Don't fail the whole pipeline — fall back to text-only mode
-        return {**state, "image_b64": None, "image_media_type": None}
+    return base64.b64encode(img_bytes).decode("utf-8"), media_type
 
 
-# ── Node 1: vision disease analysis ──────────────────────────
-def analyze_image_for_disease(state: AdvisoryState) -> AdvisoryState:
-    """
-    Use Gemini vision to diagnose crop disease from image.
-    Only runs if image_b64 is present.
-    """
-    if not state.get("image_b64"):
-        logger.info(f"No image for {state['request_id']}, skipping vision analysis")
-        return state
-
-    try:
-        crop_context = state.get("crop_type") or "unknown crop"
-
-        vision_prompt = f"""You are an expert plant pathologist AI specializing in crops grown in Punjab, Pakistan.
+def _diagnose_image(image_b64: str, media_type: str, crop_type: Optional[str]) -> str:
+    """Run the vision model and return a JSON string diagnosis."""
+    prompt = f"""You are an expert plant pathologist AI specializing in crops grown in Punjab, Pakistan.
 
 Analyze this crop image carefully and provide a diagnosis.
 
-Crop type (if known): {crop_context}
+Crop type (if known): {crop_type or "unknown crop"}
 
 Respond ONLY with a valid JSON object in this exact format (no markdown, no extra text):
 {{
@@ -138,242 +245,421 @@ Respond ONLY with a valid JSON object in this exact format (no markdown, no extr
 
 If the image is not a crop/plant, set has_disease to false and explain in description."""
 
-        messages = [
-            HumanMessage(content=[
+    messages = [
+        HumanMessage(
+            content=[
                 {
                     "type": "image_url",
-                    "image_url": {
-                        "url": f"data:{state['image_media_type']};base64,{state['image_b64']}"
-                    }
+                    "image_url": {"url": f"data:{media_type};base64,{image_b64}"},
                 },
-                {
-                    "type": "text",
-                    "text": vision_prompt
-                }
-            ])
-        ]
-
-        response = llm.invoke(messages)
-        raw = response.content.strip()
-
-        # Strip markdown fences if present
-        if raw.startswith("```"):
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
-        raw = raw.strip()
-
-        import json
-        diagnosis = json.loads(raw)
-
-        logger.info(
-            f"Vision diagnosis for {state['request_id']}: "
-            f"{diagnosis.get('disease_name')} (conf={diagnosis.get('confidence')})"
+                {"type": "text", "text": prompt},
+            ]
         )
-        return {**state, "vision_diagnosis": diagnosis}
+    ]
 
-    except Exception as e:
-        logger.error(f"Vision analysis failed for {state['request_id']}: {e}")
-        return {**state, "vision_diagnosis": None}
+    response = llm.invoke(messages)
+    raw = _content_to_text(response.content).strip()
 
+    if raw.startswith("```"):
+        raw = raw.split("```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+    raw = raw.strip()
 
-# ── Node 2: extract disease hint (text-based fallback) ────────
-def extract_disease_hint(state: AdvisoryState) -> AdvisoryState:
-    """
-    If we already have a vision diagnosis, use that.
-    Otherwise fall back to keyword matching on the query text.
-    """
-    # If vision already found something, use it as the hint
-    if state.get("vision_diagnosis") and state["vision_diagnosis"].get("has_disease"):
-        diag = state["vision_diagnosis"]
-        hint = f"{diag['disease_name']} (confidence: {diag['confidence']:.0%}, severity: {diag['severity']})"
-        return {**state, "disease_hint": hint}
-
-    # Text-based keyword fallback
-    query = state.get("query_text", "") or ""
-    keywords = {
-        "yellow":   "nitrogen deficiency or waterlogging",
-        "spots":    "fungal disease",
-        "wilt":     "bacterial wilt or root rot",
-        "dry":      "drought stress",
-        "insects":  "pest infestation",
-        "aphid":    "aphid infestation",
-        "rust":     "wheat rust fungal disease",
-        "blight":   "blight disease",
-        "curl":     "leaf curl virus",
-        "white":    "powdery mildew",
-    }
-    hint = None
-    for word, diagnosis in keywords.items():
-        if word in query.lower():
-            hint = diagnosis
-            break
-
-    logger.info(f"Disease hint: {hint}")
-    return {**state, "disease_hint": hint}
-
-
-# ── Node 3: generate advisory ─────────────────────────────────
-def generate_advisory(state: AdvisoryState) -> AdvisoryState:
     try:
-        # Build disease context — vision result takes priority
-        vision = state.get("vision_diagnosis")
-        if vision and vision.get("has_disease"):
-            symptoms = ", ".join(vision.get("symptoms_observed", []))
-            disease_context = f"""VISION AI DIAGNOSIS (from farmer's photo):
-- Disease: {vision['disease_name']}
-- Confidence: {vision['confidence']:.0%}
-- Severity: {vision['severity']}
-- Affected area: ~{vision.get('affected_area_pct', '?')}%
-- Symptoms observed: {symptoms}
-- AI observation: {vision['description']}"""
-        elif vision and not vision.get("has_disease"):
-            disease_context = f"IMAGE ANALYSIS: No disease detected. {vision.get('description', 'Crop appears healthy.')}"
-        elif state.get("disease_hint"):
-            disease_context = f"Text-based hint: {state['disease_hint']}"
+        return json.dumps(json.loads(raw), ensure_ascii=False)
+    except (TypeError, ValueError):
+        return raw
+
+
+# ── Tools ─────────────────────────────────────────────────────
+
+def _build_tools(
+    phone: str,
+    image_url: Optional[str],
+    image_b64: Optional[str],
+    image_media_type: Optional[str],
+    ctx_latitude: Optional[float],
+    ctx_longitude: Optional[float],
+):
+    @tool
+    def get_farmer_profile() -> str:
+        """Return the farmer's saved profile and active field, or 'not_registered'."""
+        profile = _load_profile(phone)
+        if not profile:
+            return "not_registered"
+        return json.dumps(profile, ensure_ascii=False, default=str)
+
+    @tool
+    def analyze_crop_photo() -> str:
+        """Analyze the crop photo the farmer just sent and return a disease diagnosis."""
+        if not image_url and not image_b64:
+            return "No photo was attached to this message."
+
+        try:
+            b64, media_type = _fetch_image_bytes(image_url, image_b64, image_media_type)
+        except Exception as exc:
+            logger.error(f"Image fetch failed for {phone}: {exc}")
+            return "Could not download the photo. Ask the farmer to resend it."
+
+        if not b64:
+            return "No photo was attached to this message."
+
+        profile = _load_profile(phone)
+        crop_type = profile.get("crop_type") if profile else None
+        try:
+            return _diagnose_image(b64, media_type or "image/jpeg", crop_type)
+        except Exception as exc:
+            logger.error(f"Vision analysis failed for {phone}: {exc}")
+            return "The photo could not be analyzed right now. Ask the farmer to describe the symptoms."
+
+    @tool
+    def get_weather_and_field_health() -> str:
+        """Get current weather, 3-day forecast, and NDVI/crop-health estimate for the farmer's field."""
+        profile = _load_profile(phone)
+        if not profile:
+            return "No farmer profile is saved yet."
+
+        lat = profile.get("latitude")
+        lng = profile.get("longitude")
+        if lat is None or lng is None:
+            return "No field location is saved. Ask the farmer to share their live location."
+
+        weather = get_weather_for_field(lat, lng)
+        if not weather:
+            return "Weather data is unavailable right now."
+
+        crop_type = profile.get("crop_type") or "other"
+        ndvi = estimate_ndvi(crop_type, weather, profile.get("ndvi_score"))
+
+        try:
+            with Session(sync_engine) as db:
+                field = db.execute(
+                    select(Field)
+                    .where(Field.farmer_phone == phone, Field.is_active == True)
+                    .order_by(Field.created_at.desc())
+                ).scalars().first()
+                if field:
+                    field.ndvi_score = ndvi
+                    db.commit()
+        except Exception as exc:
+            logger.warning(f"Could not persist NDVI for {phone}: {exc}")
+
+        return json.dumps(
+            {
+                "weather": weather,
+                "crop_type": crop_type,
+                "ndvi_estimate": ndvi,
+                "ndvi_band": (
+                    "good" if ndvi >= 0.6 else "moderate" if ndvi >= 0.4 else "poor"
+                ),
+            },
+            ensure_ascii=False,
+        )
+
+    @tool
+    def save_farmer_profile(
+        name: Optional[str] = None,
+        district: Optional[str] = None,
+        crop_type: Optional[str] = None,
+        village: Optional[str] = None,
+        area_ha: Optional[float] = None,
+        soil_type: Optional[str] = None,
+        irrigation_method: Optional[str] = None,
+        preferred_language: Optional[str] = None,
+        latitude: Optional[float] = None,
+        longitude: Optional[float] = None,
+    ) -> str:
+        """Save or update the farmer's profile and main field.
+
+        Only call after collecting at least name, district, and crop_type.
+        Missing optional values may be omitted.
+        """
+        if not (name and district and crop_type):
+            return "Cannot save yet: name, district, and crop_type are required."
+
+        lat = latitude if latitude is not None else ctx_latitude
+        lng = longitude if longitude is not None else ctx_longitude
+
+        try:
+            with Session(sync_engine) as db:
+                farmer = db.execute(
+                    select(Farmer).where(Farmer.phone_number == phone)
+                ).scalar_one_or_none()
+
+                if farmer:
+                    farmer.is_active = True
+                    farmer.name = name
+                    farmer.district = district
+                    if village is not None:
+                        farmer.village = village
+                    if preferred_language:
+                        farmer.preferred_language = preferred_language
+                    farmer.crop_profile = {
+                        "crops": [crop_type],
+                        "area_ha": area_ha,
+                    }
+                else:
+                    farmer = Farmer(
+                        phone_number=phone,
+                        name=name,
+                        district=district,
+                        village=village,
+                        preferred_language=preferred_language or "ur",
+                        crop_profile={"crops": [crop_type], "area_ha": area_ha},
+                        is_active=True,
+                    )
+                    db.add(farmer)
+                    db.flush()
+
+                field = db.execute(
+                    select(Field)
+                    .where(Field.farmer_phone == phone, Field.is_active == True)
+                    .order_by(Field.created_at.desc())
+                ).scalars().first()
+
+                if field:
+                    field.crop_type = crop_type
+                    if area_ha is not None:
+                        field.area_ha = area_ha
+                    if soil_type is not None:
+                        field.soil_type = soil_type
+                    if irrigation_method is not None:
+                        field.irrigation_method = irrigation_method
+                    if lat is not None:
+                        field.latitude = lat
+                    if lng is not None:
+                        field.longitude = lng
+                else:
+                    field = Field(
+                        farmer_phone=phone,
+                        name="Main Field",
+                        crop_type=crop_type,
+                        area_ha=area_ha,
+                        soil_type=soil_type,
+                        irrigation_method=irrigation_method,
+                        latitude=lat,
+                        longitude=lng,
+                        is_active=True,
+                    )
+                    db.add(field)
+
+                db.commit()
+
+            if lat is not None and lng is not None:
+                _clear_pending_location(phone)
+
+            logger.info(f"Profile saved for {phone}: name={name} crop={crop_type}")
+            return f"Profile saved for {name}."
+        except Exception as exc:
+            logger.error(f"Profile save failed for {phone}: {exc}")
+            return "Could not save the profile right now. Please try again."
+
+    @tool
+    def save_field_location(
+        latitude: Optional[float] = None,
+        longitude: Optional[float] = None,
+    ) -> str:
+        """Save or update the farmer's field location from a shared live location."""
+        lat = latitude if latitude is not None else ctx_latitude
+        lng = longitude if longitude is not None else ctx_longitude
+        if lat is None or lng is None:
+            return "No location values were provided."
+
+        try:
+            with Session(sync_engine) as db:
+                farmer = db.execute(
+                    select(Farmer).where(
+                        Farmer.phone_number == phone,
+                        Farmer.is_active == True,
+                    )
+                ).scalar_one_or_none()
+                if not farmer:
+                    return "Farmer is not registered yet. Collect the profile first."
+
+                field = db.execute(
+                    select(Field)
+                    .where(Field.farmer_phone == phone, Field.is_active == True)
+                    .order_by(Field.created_at.desc())
+                ).scalars().first()
+
+                if field:
+                    field.latitude = lat
+                    field.longitude = lng
+                else:
+                    crops = (farmer.crop_profile or {}).get("crops") or ["other"]
+                    db.add(
+                        Field(
+                            farmer_phone=phone,
+                            name="Main Field",
+                            crop_type=crops[0],
+                            latitude=lat,
+                            longitude=lng,
+                            is_active=True,
+                        )
+                    )
+                db.commit()
+
+            _clear_pending_location(phone)
+            return "Field location saved."
+        except Exception as exc:
+            logger.error(f"Location save failed for {phone}: {exc}")
+            return "Could not save the location right now."
+
+    return [
+        get_farmer_profile,
+        analyze_crop_photo,
+        get_weather_and_field_health,
+        save_farmer_profile,
+        save_field_location,
+    ]
+
+
+# ── Prompt ────────────────────────────────────────────────────
+
+def _build_system_prompt(phone: str, profile: Optional[dict]) -> str:
+    if profile:
+        registered = "REGISTERED"
+        if profile.get("latitude") is not None:
+            location_line = (
+                f"- Field location: {profile.get('latitude')}, "
+                f"{profile.get('longitude')}"
+            )
         else:
-            disease_context = "No specific pattern — provide general crop health guidance."
+            location_line = "- Field location: not saved"
+        details = (
+            f"- Name: {profile.get('name')}\n"
+            f"- District: {profile.get('district') or 'unknown'}\n"
+            f"- Village: {profile.get('village') or 'unknown'}\n"
+            f"- Main crop: {profile.get('crop_type') or 'unknown'}\n"
+            f"- Field size: {profile.get('area_ha') or 'unknown'} hectares\n"
+            f"- Soil: {profile.get('soil_type') or 'unknown'}\n"
+            f"- Irrigation: {profile.get('irrigation_method') or 'unknown'}\n"
+            f"{location_line}"
+        )
+    else:
+        registered = "NOT REGISTERED"
+        details = "- No profile saved yet."
 
-        ndvi_context = "Not available"
-        if state.get("ndvi_score") is not None:
-            score = state["ndvi_score"]
-            if score >= 0.6:
-                ndvi_context = f"{score:.2f} — Crop health is GOOD"
-            elif score >= 0.4:
-                ndvi_context = f"{score:.2f} — Crop health is MODERATE, monitor closely"
-            else:
-                ndvi_context = f"{score:.2f} — Crop health is POOR, urgent attention needed"
+    return f"""You are "Zara", an AI agricultural advisor for smallholder farmers in Punjab, Pakistan.
+You talk to farmers on WhatsApp. You own the entire conversation, including first-time registration.
 
-        has_image = bool(state.get("image_b64") or state.get("image_url"))
+CURRENT FARMER
+- Phone: {phone}
+- Registration: {registered}
+{details}
 
-        system_prompt = f"""You are an expert agricultural advisor for smallholder farmers in Punjab, Pakistan.
-Always respond in BOTH Urdu and English — Urdu first, then English.
-Be specific and actionable. Use product names available in Pakistan with exact dosages.
-{'The farmer sent a PHOTO of their crop — your diagnosis is based on visual AI analysis.' if has_image else ''}
+HOW TO WORK
+1. Decide what this message needs, then use your tools instead of guessing.
+2. If the farmer sends a photo, you MUST call analyze_crop_photo before giving advice.
+3. If weather, rainfall, or field health matters, call get_weather_and_field_health.
+4. Never invent profile details. Use the CURRENT FARMER block or call get_farmer_profile.
 
-FARMER PROFILE:
-- Name: {state.get("farmer_name") or "Unknown"}
-- District: {state.get("district") or "Punjab, Pakistan"}
-- Crop: {state.get("crop_type") or "Unknown"}
-- Field size: {state.get("area_ha") or "Unknown"} hectares
-- Soil type: {state.get("soil_type") or "Unknown"}
-- Irrigation: {state.get("irrigation_method") or "Unknown"}
-- Field health (NDVI): {ndvi_context}
+ONBOARDING (only when NOT REGISTERED)
+- Collect details conversationally, one or two questions per reply. Never send a form or numbered questionnaire.
+- Required before saving: name, district, and main crop.
+- Optional: village, area in hectares, soil type, irrigation method, preferred language, live field location.
+- Once you have the required three, call save_farmer_profile. Then welcome the farmer and invite a crop photo or question.
+- If the farmer shares a live location, call save_field_location after registration, or pass it when saving the profile.
+- If you save the profile during this turn, treat the farmer as registered for the rest of the turn.
 
-DISEASE ANALYSIS:
-{disease_context}
-
-Structure your response EXACTLY like this:
-
-**تشخیص:** (one sentence)
-**فوری اقدام:**
-- (bullet 1)
-- (bullet 2)
-**علاج:** (product name, dosage, timing in Urdu)
-**احتیاط:** (one prevention tip)
-
----
-
-**Diagnosis:** (one sentence)
-**Immediate Action:**
-- (bullet 1)
-- (bullet 2)
-**Treatment:** (specific product, dosage, timing)
-**Prevention:** (one tip for next season)
-**Urgency:** LOW / MEDIUM / HIGH"""
-
-        messages = [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=f"Farmer's message: {state.get('query_text') or 'Please analyze my crop photo'}"),
-        ]
-
-        response = llm.invoke(messages)
-        logger.info(f"Advisory generated for {state['request_id']}")
-        return {**state, "advisory_draft": response.content, "error": None}
-
-    except Exception as e:
-        logger.error(f"LLM failed: {e}")
-        return {**state, "error": str(e)}
+ADVISORY STYLE
+- Reply in Urdu first, then English, unless the farmer clearly prefers English.
+- Be specific and actionable. Use product names and dosages available in Pakistan when relevant.
+- Keep WhatsApp replies compact (under about 1200 characters) and easy to scan.
+- For disease advice use: Diagnosis / Immediate action / Treatment / Prevention / Urgency.
+- Never mention tool names, JSON, or internal steps."""
 
 
-# ── Node 4: fallback ──────────────────────────────────────────
-def fallback_advisory(state: AdvisoryState) -> AdvisoryState:
-    logger.warning(f"Fallback used for {state['request_id']}")
-    return {**state, "advisory_draft": (
-        "معذرت، ابھی ہمارا سسٹم مصروف ہے۔ براہ کرم دوبارہ کوشش کریں۔\n\n"
-        "Sorry, the advisory system is temporarily unavailable. "
-        "Please try again in a few minutes."
-    ), "error": None}
+# ── Public entrypoint ─────────────────────────────────────────
+
+def _extract_final_text(messages: list) -> str:
+    for message in reversed(messages or []):
+        if isinstance(message, AIMessage):
+            text = _content_to_text(message.content).strip()
+            if text:
+                return text
+    return ""
 
 
-# ── Node 5: finalize ──────────────────────────────────────────
-def finalize_response(state: AdvisoryState) -> AdvisoryState:
-    return {**state, "final_response": state.get("advisory_draft")}
-
-
-# ── Routing ───────────────────────────────────────────────────
-def route_after_generation(state: AdvisoryState) -> str:
-    return "fallback_advisory" if state.get("error") else "finalize_response"
-
-
-# ── Build graph ───────────────────────────────────────────────
-def build_advisory_graph():
-    graph = StateGraph(AdvisoryState)
-
-    graph.add_node("fetch_image_bytes",         fetch_image_bytes)
-    graph.add_node("analyze_image_for_disease", analyze_image_for_disease)
-    graph.add_node("extract_disease_hint",      extract_disease_hint)
-    graph.add_node("generate_advisory",         generate_advisory)
-    graph.add_node("fallback_advisory",         fallback_advisory)
-    graph.add_node("finalize_response",         finalize_response)
-
-    graph.set_entry_point("fetch_image_bytes")
-    graph.add_edge("fetch_image_bytes",         "analyze_image_for_disease")
-    graph.add_edge("analyze_image_for_disease", "extract_disease_hint")
-    graph.add_edge("extract_disease_hint",      "generate_advisory")
-    graph.add_conditional_edges("generate_advisory", route_after_generation)
-    graph.add_edge("fallback_advisory",  "finalize_response")
-    graph.add_edge("finalize_response",  END)
-    return graph.compile()
-
-advisory_graph = build_advisory_graph()
-
-
-# ── Public function ───────────────────────────────────────────
-def run_advisory_pipeline(
-    request_id: str,
-    farmer_phone: str,
-    query_text: str | None,
-    image_url: str | None,
+def run_agent_turn(
+    phone: str,
+    text: str | None = None,
+    image_url: str | None = None,
     image_b64: str | None = None,
     image_media_type: str | None = None,
-    # real context from DB
-    farmer_name: str | None = None,
-    crop_type: str | None = None,
-    area_ha: float | None = None,
-    soil_type: str | None = None,
-    irrigation_method: str | None = None,
-    district: str | None = None,
-    ndvi_score: float | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
 ) -> str:
-    result = advisory_graph.invoke({
-        "request_id": request_id,
-        "farmer_phone": farmer_phone,
-        "query_text": query_text,
-        "image_url": image_url,
-        "image_b64": image_b64,
-        "image_media_type": image_media_type,
-        "farmer_name": farmer_name,
-        "crop_type": crop_type,
-        "area_ha": area_ha,
-        "soil_type": soil_type,
-        "irrigation_method": irrigation_method,
-        "district": district,
-        "ndvi_score": ndvi_score,
-        "disease_hint": None,
-        "vision_diagnosis": None,
-        "advisory_draft": None,
-        "final_response": None,
-        "error": None,
-    })
-    return result.get("final_response", "No response generated")
+    """Run one conversational turn for a farmer and return the reply text."""
+    profile = _load_profile(phone)
+
+    if latitude is not None and longitude is not None:
+        _save_pending_location(phone, latitude, longitude)
+
+    ctx_latitude, ctx_longitude = latitude, longitude
+    if ctx_latitude is None or ctx_longitude is None:
+        ctx_latitude, ctx_longitude = _load_pending_location(phone)
+
+    tools = _build_tools(
+        phone=phone,
+        image_url=image_url,
+        image_b64=image_b64,
+        image_media_type=image_media_type,
+        ctx_latitude=ctx_latitude,
+        ctx_longitude=ctx_longitude,
+    )
+
+    agent = create_agent(
+        model=llm,
+        tools=tools,
+        system_prompt=_build_system_prompt(phone, profile),
+    )
+
+    user_text = (text or "").strip()
+    history_text = user_text
+
+    if image_url or image_b64:
+        user_text = (
+            user_text
+            + "\n\n[The farmer attached a crop photo. Call analyze_crop_photo to inspect it.]"
+        ).strip()
+        history_text = (history_text + " [photo attached]").strip()
+
+    if latitude is not None and longitude is not None:
+        user_text = (
+            user_text
+            + f"\n\n[The farmer shared their live field location: "
+            f"latitude {latitude}, longitude {longitude}. Save it if appropriate.]"
+        ).strip()
+        history_text = (
+            history_text + f" [shared location {latitude}, {longitude}]"
+        ).strip()
+
+    if not user_text:
+        user_text = "[The farmer sent an empty message.]"
+    if not history_text:
+        history_text = "[empty message]"
+
+    messages = [*load_history(phone), HumanMessage(content=user_text)]
+
+    try:
+        result = agent.invoke(
+            {"messages": messages},
+            config={"recursion_limit": 12},
+        )
+        new_messages = result.get("messages", [])[len(messages):]
+        reply = _extract_final_text(new_messages)
+    except Exception as exc:
+        logger.error(f"Agent turn failed for {phone}: {exc}")
+        reply = ""
+
+    if not reply:
+        reply = (
+            "معذرت، ابھی ہمارا سسٹم مصروف ہے۔ براہ کرم دوبارہ کوشش کریں۔\n\n"
+            "Sorry, the advisory system is temporarily unavailable. "
+            "Please try again in a few minutes."
+        )
+
+    save_history(phone, history_text, reply)
+    return reply

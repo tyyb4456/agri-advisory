@@ -1,9 +1,8 @@
 .env
 __pycache__
-terminal_guide.txt
-celerybeat-schedule
-celerybeat-schedule-shm
-celerybeat-schedule-wal
+celerybeat-schedule.bak
+celerybeat-schedule.dat
+celerybeat-schedule.dir
 create_admin.py
 
 .venv
