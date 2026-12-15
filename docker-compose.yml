@@ -20,7 +20,7 @@ services:
 
   # ── Redis ──────────────────────────────────────────────────
   redis:
-    image: redis:7-alpine
+    image: redis:7.4-alpine
     restart: unless-stopped
     ports:
       - "6380:6379"
