@@ -23,6 +23,7 @@ import redis as redis_lib
 from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain.chat_models import init_chat_model
+from langchain_core.exceptions import ModelError, ModelInvalidRequestError
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
 from sqlalchemy import create_engine, select
@@ -39,7 +40,9 @@ logger = logging.getLogger(__name__)
 # ── Model / agent configuration ───────────────────────────────
 MODEL_SPEC = "google_genai:gemini-4-hydrogen"
 
-llm = init_chat_model(MODEL_SPEC)
+# Keep these small: the whole turn must fit in Celery's 60s soft time limit, and
+# the task retries anyway. For Gemini, max_retries counts total attempts.
+llm = init_chat_model(MODEL_SPEC, timeout=30, max_retries=2)
 
 sync_engine = create_engine(
     settings.DATABASE_URL.replace("postgresql+asyncpg", "postgresql+psycopg2")
@@ -49,6 +52,25 @@ redis_client = redis_lib.Redis.from_url(settings.REDIS_URL, decode_responses=Tru
 
 HISTORY_TTL = 60 * 60 * 24 * 7   # 7 days
 HISTORY_LIMIT = 40               # keep last 20 user/assistant pairs
+
+
+# ── Errors ────────────────────────────────────────────────────
+
+class EmptyAgentReply(RuntimeError):
+    """The agent finished without producing any text for the farmer."""
+
+
+def is_permanent_error(exc: Exception) -> bool:
+    """True when retrying cannot help, e.g. a bad API key or unknown model."""
+    return isinstance(exc, ModelError) and not exc.is_retryable
+
+
+def _is_dead_link(exc: Exception) -> bool:
+    """True when an image URL will never work, as opposed to a temporary failure."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return 400 <= status < 500 and status not in (408, 429)
+    return isinstance(exc, (httpx.InvalidURL, httpx.UnsupportedProtocol))
 
 
 # ── Conversation memory ───────────────────────────────────────
@@ -300,6 +322,8 @@ def _build_tools(
             b64, media_type = _fetch_image_bytes(image_url, image_b64, image_media_type)
         except Exception as exc:
             logger.error(f"Image fetch failed for {phone}: {exc}")
+            if not _is_dead_link(exc):
+                raise   # temporary: let the task retry with the same photo
             return "Could not download the photo. Ask the farmer to resend it."
 
         if not b64:
@@ -309,9 +333,14 @@ def _build_tools(
         crop_type = profile.get("crop_type") if profile else None
         try:
             return _diagnose_image(b64, media_type or "image/jpeg", crop_type)
-        except Exception as exc:
-            logger.error(f"Vision analysis failed for {phone}: {exc}")
-            return "The photo could not be analyzed right now. Ask the farmer to describe the symptoms."
+        except ModelInvalidRequestError as exc:
+            # The model rejected this image. Any other failure propagates so the
+            # task can retry instead of giving advice without seeing the photo.
+            logger.error(f"Photo rejected by vision model for {phone}: {exc}")
+            return (
+                "The photo could not be read. Ask the farmer to resend a clear "
+                "photo or describe the symptoms."
+            )
 
     @tool
     def get_weather_and_field_health() -> str:
@@ -591,7 +620,11 @@ def run_agent_turn(
     latitude: float | None = None,
     longitude: float | None = None,
 ) -> str:
-    """Run one conversational turn for a farmer and return the reply text."""
+    """Run one conversational turn for a farmer and return the reply text.
+
+    Raises if the model fails or returns nothing. The calling task decides
+    whether to retry, and failed turns are never written to chat history.
+    """
     profile = _load_profile(phone)
 
     if latitude is not None and longitude is not None:
@@ -643,23 +676,14 @@ def run_agent_turn(
 
     messages = [*load_history(phone), HumanMessage(content=user_text)]
 
-    try:
-        result = agent.invoke(
-            {"messages": messages},
-            config={"recursion_limit": 12},
-        )
-        new_messages = result.get("messages", [])[len(messages):]
-        reply = _extract_final_text(new_messages)
-    except Exception as exc:
-        logger.error(f"Agent turn failed for {phone}: {exc}")
-        reply = ""
-
+    result = agent.invoke(
+        {"messages": messages},
+        config={"recursion_limit": 12},
+    )
+    new_messages = result.get("messages", [])[len(messages):]
+    reply = _extract_final_text(new_messages)
     if not reply:
-        reply = (
-            "معذرت، ابھی ہمارا سسٹم مصروف ہے۔ براہ کرم دوبارہ کوشش کریں۔\n\n"
-            "Sorry, the advisory system is temporarily unavailable. "
-            "Please try again in a few minutes."
-        )
+        raise EmptyAgentReply(f"Agent returned no text for {phone}")
 
     save_history(phone, history_text, reply)
     return reply

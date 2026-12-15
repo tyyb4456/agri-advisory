@@ -14,6 +14,13 @@ sync_engine = create_engine(
     settings.DATABASE_URL.replace("postgresql+asyncpg", "postgresql+psycopg2")
 )
 
+# Sent once, when a message has permanently failed. Never stored as an answer.
+FAILURE_REPLY = (
+    "معذرت، ابھی ہمارا سسٹم مصروف ہے۔ براہ کرم کچھ دیر بعد دوبارہ کوشش کریں۔\n\n"
+    "Sorry, the advisory system is temporarily unavailable. "
+    "Please try again in a few minutes."
+)
+
 
 @celery_app.task(bind=True, max_retries=3, queue="advisory")
 def process_advisory_request(
@@ -28,13 +35,17 @@ def process_advisory_request(
     Status machine:
         pending → processing → completed  (image_b64 cleared here + by DB trigger)
                              → failed     (image_b64 cleared here + by DB trigger)
+                             → pending    (temporary error, waiting to retry;
+                                           image_b64 is kept)
+
+    Permanent errors (bad API key, unknown model) skip the retries.
 
     image_b64 is cleared in the app layer AND the DB trigger fires as a
     belt-and-suspenders. Either one alone is sufficient; both together means
     the blob is guaranteed gone regardless of which code path ran.
     """
     from app.models.advisory import AdvisoryRequest, AdvisoryStatus
-    from app.services.advisory_agent import run_agent_turn
+    from app.services.advisory_agent import is_permanent_error, run_agent_turn
 
     try:
         logger.info(
@@ -53,8 +64,10 @@ def process_advisory_request(
                 logger.error(f"Advisory {advisory_request_id} not found")
                 return
 
-            if advisory.status == AdvisoryStatus.completed:
-                logger.info(f"Advisory {advisory_request_id} already completed")
+            if advisory.status in (AdvisoryStatus.completed, AdvisoryStatus.failed):
+                logger.info(
+                    f"Advisory {advisory_request_id} already {advisory.status.value}"
+                )
                 return
 
             advisory.status = AdvisoryStatus.processing
@@ -98,9 +111,8 @@ def process_advisory_request(
             f"(attempt {self.request.retries + 1}/{self.max_retries + 1}): {exc}"
         )
 
-        is_final_attempt = self.request.retries >= self.max_retries
-
-        if is_final_attempt:
+        if is_permanent_error(exc) or self.request.retries >= self.max_retries:
+            whatsapp_phone = None
             try:
                 with Session(sync_engine) as db:
                     adv = db.execute(
@@ -111,14 +123,21 @@ def process_advisory_request(
                     if adv:
                         adv.status    = AdvisoryStatus.failed
                         adv.image_b64 = None  # clear blob on failure too
+                        if adv.channel == "whatsapp":
+                            whatsapp_phone = adv.farmer_phone
                         db.commit()
                         logger.error(
                             f"Advisory {advisory_request_id} permanently failed "
-                            f"after {self.max_retries + 1} attempts"
+                            f"after {self.request.retries + 1} attempt(s)"
                         )
             except Exception as db_exc:
                 logger.error(f"Failed to mark advisory as failed: {db_exc}")
+
+            if whatsapp_phone:
+                _send_whatsapp_reply(whatsapp_phone, FAILURE_REPLY)
+            return {"status": "failed", "request_id": advisory_request_id}
         else:
+            _set_pending_for_retry(advisory_request_id)
             countdown = 30 * (2 ** self.request.retries)
             logger.info(
                 f"Retrying advisory {advisory_request_id} in {countdown}s"
@@ -142,7 +161,7 @@ def process_whatsapp_message(
     update here. Once the agent saves the profile, later messages take the
     registered/advisory path.
     """
-    from app.services.advisory_agent import run_agent_turn
+    from app.services.advisory_agent import is_permanent_error, run_agent_turn
 
     try:
         response = run_agent_turn(
@@ -160,12 +179,8 @@ def process_whatsapp_message(
             f"WhatsApp agent turn failed for {phone} "
             f"(attempt {self.request.retries + 1}/{self.max_retries + 1}): {exc}"
         )
-        if self.request.retries >= self.max_retries:
-            _send_whatsapp_reply(
-                phone,
-                "معذرت، ابھی سسٹم مصروف ہے۔ دوبارہ کوشش کریں۔\n\n"
-                "Sorry, the system is busy. Please try again shortly.",
-            )
+        if is_permanent_error(exc) or self.request.retries >= self.max_retries:
+            _send_whatsapp_reply(phone, FAILURE_REPLY)
             return {"status": "failed", "phone": phone}
         raise self.retry(exc=exc, countdown=30 * (2 ** self.request.retries))
 
@@ -251,6 +266,27 @@ def purge_stale_image_blobs():
     except Exception as exc:
         logger.error(f"purge_stale_image_blobs failed: {exc}")
         raise
+
+
+def _set_pending_for_retry(advisory_request_id: str):
+    """
+    Put a row back to pending while it waits for its next attempt.
+
+    cleanup_stuck_advisories fails rows that stay in 'processing' too long and
+    deletes their photo. The status change also refreshes updated_at, so each
+    attempt gets its own 5 minutes.
+    """
+    from app.models.advisory import AdvisoryRequest, AdvisoryStatus
+
+    try:
+        with Session(sync_engine) as db:
+            advisory = db.get(AdvisoryRequest, uuid.UUID(advisory_request_id))
+            if advisory and advisory.status == AdvisoryStatus.processing:
+                advisory.status = AdvisoryStatus.pending
+                db.commit()
+    except Exception as exc:
+        # Still retry: the next attempt does not depend on this update.
+        logger.error(f"Could not reset advisory {advisory_request_id}: {exc}")
 
 
 def _send_whatsapp_reply(phone: str, text: str):
