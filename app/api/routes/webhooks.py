@@ -11,6 +11,9 @@ Routing here is only about storage:
   - registered farmer   → persist an AdvisoryRequest, then run an agent turn
 """
 
+import hashlib
+import hmac
+import json
 import logging
 from fastapi import APIRouter, Request, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -47,9 +50,24 @@ async def verify_whatsapp_webhook(
     Meta calls this GET when you register the webhook URL.
     Must echo hub.challenge to prove server ownership.
     """
-    if hub_mode == "subscribe" and hub_verify_token == settings.WHATSAPP_VERIFY_TOKEN:
+    expected = settings.WHATSAPP_VERIFY_TOKEN
+    if (
+        hub_mode == "subscribe"
+        and expected   # a blank setting must never match a blank token
+        and hmac.compare_digest((hub_verify_token or "").encode(), expected.encode())
+    ):
         return int(hub_challenge)
     raise HTTPException(status_code=403, detail="Verification failed")
+
+
+def _has_valid_signature(body: bytes, header: str | None) -> bool:
+    """Meta signs the raw request body with the app secret."""
+    secret = settings.WHATSAPP_APP_SECRET
+    if not secret:
+        logger.error("WHATSAPP_APP_SECRET is not set, so every message is rejected")
+        return False
+    expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest((header or "").encode(), expected.encode())
 
 
 # ── Main WhatsApp webhook (POST) ──────────────────────────────
@@ -59,36 +77,16 @@ async def receive_whatsapp(
     db: AsyncSession = Depends(get_db),
     redis=Depends(get_redis),
 ):
-    payload = await request.json()
+    # ── 1. Check it came from Meta, then parse ────────────────
+    body = await request.body()
+    if not _has_valid_signature(body, request.headers.get("X-Hub-Signature-256")):
+        raise HTTPException(status_code=403, detail="Invalid signature")
+    try:
+        payload = json.loads(body)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON") from exc
 
-    # ── 1. Parse message ──────────────────────────────────────
-    # Try real WhatsApp Cloud API format first.
-    # extract_message_from_payload handles text / image / location.
     message = extract_message_from_payload(payload)
-
-    # Fall back to our local test/dev format:
-    # { "message_id": "...", "from": "+92...", "text": "...",
-    #   "image_url": "...", "latitude": 31.5, "longitude": 74.3 }
-    if not message:
-        message_id   = payload.get("message_id")
-        farmer_phone = payload.get("from")
-        if message_id and farmer_phone:
-            lat = payload.get("latitude")
-            lng = payload.get("longitude")
-            mtype = (
-                "location" if (lat is not None and lng is not None)
-                else "image"  if payload.get("image_url")
-                else "text"
-            )
-            message = {
-                "message_id":  message_id,
-                "from_number": farmer_phone,
-                "type":        mtype,
-                "text":        payload.get("text"),
-                "image_url":   payload.get("image_url"),
-                "latitude":    float(lat) if lat is not None else None,
-                "longitude":   float(lng) if lng is not None else None,
-            }
 
     # Delivery receipts, read receipts, status callbacks — always 200
     if not message:
@@ -194,25 +192,4 @@ async def _queue_message(message: dict, db: AsyncSession) -> dict:
         "status":      "ok",
         "flow":        "advisory",
         "advisory_id": str(advisory.id),
-    }
-
-
-# ── Status polling (dashboard / tests) ───────────────────────
-@router.get("/advisory/{advisory_id}")
-async def get_advisory_status(
-    advisory_id: str,
-    db: AsyncSession = Depends(get_db),
-):
-    result = await db.execute(
-        select(AdvisoryRequest).where(AdvisoryRequest.id == advisory_id)
-    )
-    advisory = result.scalar_one_or_none()
-    if not advisory:
-        raise HTTPException(status_code=404, detail="Not found")
-
-    return {
-        "id":            str(advisory.id),
-        "status":        advisory.status,
-        "response_text": advisory.response_text,
-        "created_at":    advisory.created_at,
     }

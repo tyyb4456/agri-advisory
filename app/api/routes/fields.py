@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.core.dependencies import get_db, require_extension_worker
+from app.core.dependencies import get_db, require_extension_worker, require_farmer_portal
 from app.core.rate_limit import farmer_registration_limit
 from app.models.field import Field
 from app.schemas.field import FieldCreate, FieldResponse
@@ -16,7 +16,7 @@ router = APIRouter()
     "/",
     response_model=FieldResponse,
     status_code=201,
-    dependencies=[Depends(farmer_registration_limit)],
+    dependencies=[Depends(require_farmer_portal), Depends(farmer_registration_limit)],
 )
 async def create_field(
     payload: FieldCreate,
@@ -24,8 +24,8 @@ async def create_field(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Public endpoint — called by the farmer portal immediately after farmer
-    registration. No JWT required, but rate-limited (shares the registration
+    Farmer portal only (off unless FARMER_PORTAL_ENABLED is set), called right
+    after farmer registration. No JWT required, but rate-limited (shares the registration
     limit so the portal's 2-step register flow counts as one combined action).
 
     Validates that the farmer_phone actually exists before creating the field,

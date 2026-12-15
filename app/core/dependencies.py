@@ -47,6 +47,14 @@ async def get_redis() -> aioredis.Redis:
     yield get_redis_pool()
 
 
+# ── Farmer portal switch ──────────────────────────────────────
+
+async def require_farmer_portal():
+    """Hide the portal endpoints, which have no login, unless they are switched on."""
+    if not settings.FARMER_PORTAL_ENABLED:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+
 # ── Auth with Redis caching ───────────────────────────────────
 #
 # Problem visible in logs:

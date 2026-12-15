@@ -6,7 +6,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 import redis.asyncio as aioredis
 
-from app.core.dependencies import get_db, get_current_user, get_redis, invalidate_user_cache
+from app.core.dependencies import (
+    get_current_user,
+    get_db,
+    get_redis,
+    invalidate_user_cache,
+    require_admin,
+)
 from app.core.rate_limit import login_limit
 from app.core.security import hash_password, verify_password, create_access_token
 from app.models.user import User
@@ -15,11 +21,16 @@ from app.schemas.user import UserCreate, UserResponse, TokenResponse
 router = APIRouter()
 
 
-@router.post("/register", response_model=UserResponse, status_code=201)
+@router.post(
+    "/register",
+    response_model=UserResponse,
+    status_code=201,
+    dependencies=[Depends(require_admin)],
+)
 async def register(payload: UserCreate, db: AsyncSession = Depends(get_db)):
     """
-    Internal endpoint — creates extension worker / admin accounts.
-    Not exposed to farmers. No rate limit needed (admin-only operation).
+    Admins only. Creates extension worker and admin accounts.
+    The first admin is created with `python -m app.add_admin`.
     """
     existing = await db.execute(select(User).where(User.email == payload.email))
     if existing.scalar_one_or_none():

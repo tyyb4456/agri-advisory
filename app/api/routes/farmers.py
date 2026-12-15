@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete
 
-from app.core.dependencies import get_db, require_extension_worker, get_current_user
+from app.core.dependencies import get_db, require_extension_worker, require_farmer_portal
 from app.core.rate_limit import farmer_registration_limit
 from app.models.farmer import Farmer
 from app.models.field import Field
@@ -18,7 +18,7 @@ router = APIRouter()
     "/",
     response_model=FarmerResponse,
     status_code=201,
-    dependencies=[Depends(farmer_registration_limit)],
+    dependencies=[Depends(require_farmer_portal), Depends(farmer_registration_limit)],
 )
 async def create_farmer(
     payload: FarmerCreate,
@@ -26,7 +26,7 @@ async def create_farmer(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Public endpoint — used by the farmer portal (no login required).
+    Farmer portal only: no login required, off unless FARMER_PORTAL_ENABLED is set.
     Rate-limited to 5 registrations per IP per hour to prevent spam.
     """
     result = await db.execute(
@@ -60,6 +60,7 @@ async def list_farmers(db: AsyncSession = Depends(get_db)):
 @router.get(
     "/check",
     summary="Check if a phone number is already registered",
+    dependencies=[Depends(require_farmer_portal)],
 )
 async def check_farmer_exists(
     phone: str,

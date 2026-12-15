@@ -207,18 +207,13 @@ CREATE EXTENSION postgis;
 alembic upgrade head
 ```
 
-**Create your first admin/extension worker user** via the API or `psql`:
+**Create your first admin.** The command asks for an email and a password of at least 12 characters. It can also reset an existing account:
 
 ```bash
-# Via the API (recommended)
-curl -X POST http://localhost:8000/api/v1/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{
-    "email": "admin@agri.pk",
-    "password": "yourpassword",
-    "role": "extension_worker"
-  }'
+uv run python -m app.add_admin
 ```
+
+After that, an admin creates other accounts with `POST /auth/register`.
 
 ---
 
@@ -258,7 +253,7 @@ Open `http://localhost:3000`. Log in with the admin user you created above.
 
 ### 6. Frontend — Farmer Portal
 
-The portal is for farmer self-registration and crop disease scanning (no login required).
+The portal is for farmer self-registration and crop disease scanning. It has no login, so anyone who knows a phone number can use that farmer's data. Its endpoints return 404 unless you set `FARMER_PORTAL_ENABLED=true`. Do that only on your own machine, never on a server others can reach.
 
 ```bash
 cd farmer-portal
@@ -290,7 +285,18 @@ REDIS_URL=redis://localhost:6379/0
 # ── WhatsApp Cloud API (optional — needed for live WhatsApp) ──
 WHATSAPP_TOKEN=your-whatsapp-access-token
 WHATSAPP_PHONE_NUMBER_ID=your-phone-number-id
-WHATSAPP_VERIFY_TOKEN=agri_advisory_webhook_secret
+WHATSAPP_VERIFY_TOKEN=any-long-random-value
+WHATSAPP_APP_SECRET=your-meta-app-secret   # without it, every incoming message is rejected
+
+# ── Docker Compose (required by docker-compose.yml) ───────────
+# Use letters and digits only, and repeat them in DATABASE_URL and REDIS_URL:
+#   DATABASE_URL=postgresql+asyncpg://postgres:<POSTGRES_PASSWORD>@localhost:5433/agri_advisory
+#   REDIS_URL=redis://:<REDIS_PASSWORD>@localhost:6380/0
+POSTGRES_PASSWORD=
+REDIS_PASSWORD=
+
+# ── Farmer portal (no login: local use only) ──────────────────
+FARMER_PORTAL_ENABLED=false
 
 # ── Debug ─────────────────────────────────────────────────────
 DEBUG=False
@@ -306,8 +312,9 @@ DEBUG=False
 2. Add the **WhatsApp** product
 3. Copy the temporary access token → `WHATSAPP_TOKEN`
 4. Copy the Phone Number ID → `WHATSAPP_PHONE_NUMBER_ID`
+5. Copy **App settings → Basic → App secret** → `WHATSAPP_APP_SECRET`
 
-> Without WhatsApp credentials, the advisory pipeline still works fully — it just won't send replies back to WhatsApp. You can test everything through the Farmer Portal's **Disease Scan** tab and the dashboard.
+> Without WhatsApp credentials, the advisory pipeline still works fully — it just won't send replies back to WhatsApp. You can test it locally through the Farmer Portal's **Disease Scan** tab (with `FARMER_PORTAL_ENABLED=true`) and the dashboard.
 
 ---
 
@@ -315,27 +322,34 @@ DEBUG=False
 
 All routes are prefixed with `/api/v1`. Interactive docs: `http://localhost:8000/docs`
 
+**Portal** endpoints have no login and return 404 unless `FARMER_PORTAL_ENABLED=true`.
+
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| `POST` | `/auth/register` | Public | Register a new user |
+| `POST` | `/auth/register` | Admin | Register a new user |
 | `POST` | `/auth/login` | Public | Login, get JWT token |
 | `GET` | `/auth/me` | JWT | Get current user |
-| `POST` | `/farmers/` | Public | Register a farmer |
-| `GET` | `/farmers/{phone}` | Public | Get farmer by phone number |
+| `POST` | `/farmers/` | Portal | Register a farmer |
+| `GET` | `/farmers/check` | Portal | Check if a phone number is registered |
+| `GET` | `/farmers/{phone}` | Extension Worker | Get farmer by phone number |
 | `DELETE` | `/farmers/{phone}` | Extension Worker | Deactivate a farmer |
-| `POST` | `/fields/` | Public | Register a field |
-| `GET` | `/fields/farmer/{phone}` | Public | List fields for a farmer |
+| `POST` | `/fields/` | Portal | Register a field |
+| `GET` | `/fields/farmer/{phone}` | Extension Worker | List fields for a farmer |
 | `GET` | `/dashboard/stats` | Extension Worker | Summary stat cards |
 | `GET` | `/dashboard/farmers` | Extension Worker | All farmers with health |
 | `GET` | `/dashboard/farmers/{phone}` | Extension Worker | Farmer detail + advisories |
 | `GET` | `/dashboard/field-health` | Extension Worker | Map data for all fields |
 | `GET` | `/dashboard/advisories/recent` | Extension Worker | Recent advisory feed |
-| `POST` | `/detections/scan` | Public | Upload crop image for analysis |
-| `GET` | `/detections/scan/{id}` | Public | Poll scan result |
-| `POST` | `/webhooks/webhook` | WhatsApp | Incoming WhatsApp messages |
-| `GET` | `/webhooks/webhook` | WhatsApp | Webhook verification |
+| `POST` | `/advisory/` | Portal | Submit a text question |
+| `GET` | `/advisory/status/{id}` | Portal | Poll a question's result |
+| `GET` | `/advisory/farmer/{phone}` | Portal | A farmer's advisory history |
+| `GET` | `/advisory/farmer/{phone}/{id}` | Portal | One advisory in full |
+| `POST` | `/detections/scan` | Portal | Upload crop image for analysis |
+| `GET` | `/detections/scan/{id}` | Portal | Poll scan result |
+| `POST` | `/webhooks/webhook` | Meta signature | Incoming WhatsApp messages |
+| `GET` | `/webhooks/webhook` | Verify token | Webhook verification |
 
-**Example: submit a disease scan via curl**
+**Example: submit a disease scan via curl** (needs `FARMER_PORTAL_ENABLED=true`)
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/detections/scan \
@@ -350,18 +364,7 @@ curl -X POST http://localhost:8000/api/v1/detections/scan \
 curl http://localhost:8000/api/v1/detections/scan/<advisory_id>
 ```
 
-**Example: simulate a WhatsApp message locally**
-
-```bash
-curl -X POST http://localhost:8000/api/v1/webhooks/webhook \
-  -H "Content-Type: application/json" \
-  -d '{
-    "message_id": "test-msg-001",
-    "from": "+923001234567",
-    "text": "میری گندم کے پتے پیلے ہو رہے ہیں",
-    "image_url": null
-  }'
-```
+The webhook only accepts messages signed with the Meta app secret. `tests/fakes.py` shows how a signed message is built.
 
 ---
 

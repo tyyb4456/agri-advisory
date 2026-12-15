@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, R
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.core.dependencies import get_db
+from app.core.dependencies import get_db, require_farmer_portal
 from app.core.rate_limit import disease_scan_limit
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
@@ -23,7 +23,7 @@ MAX_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 
 @router.post(
     "/scan",
-    dependencies=[Depends(disease_scan_limit)],
+    dependencies=[Depends(require_farmer_portal), Depends(disease_scan_limit)],
 )
 async def scan_crop_image(
     request: Request,
@@ -102,7 +102,7 @@ async def scan_crop_image(
     }
 
 
-@router.get("/scan/{advisory_id}")
+@router.get("/scan/{advisory_id}", dependencies=[Depends(require_farmer_portal)])
 async def get_scan_result(
     advisory_id: str,
     db: AsyncSession = Depends(get_db),

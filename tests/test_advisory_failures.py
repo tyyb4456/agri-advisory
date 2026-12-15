@@ -258,7 +258,7 @@ def test_unreadable_photo_asks_farmer_to_resend(engine, use_llm):
 
 
 def _http_error(status):
-    request = httpx.Request("GET", "https://example.test/photo")
+    request = httpx.Request("GET", "https://graph.facebook.com/v25.0/123")
     return httpx.HTTPStatusError(
         str(status), request=request, response=httpx.Response(status, request=request)
     )
@@ -274,7 +274,7 @@ def test_temporary_download_failure_propagates(engine, use_llm, monkeypatch, err
     monkeypatch.setattr(advisory_agent, "_fetch_image_bytes", fail)
     use_llm(photo_tool_call())
     with pytest.raises(type(error)):
-        advisory_agent.run_agent_turn(PHONE, image_url="https://example.test/photo")
+        advisory_agent.run_agent_turn(PHONE, image_url="https://graph.facebook.com/v25.0/123")
 
 
 def test_dead_photo_link_asks_farmer_to_resend(engine, use_llm, monkeypatch):
@@ -283,7 +283,7 @@ def test_dead_photo_link_asks_farmer_to_resend(engine, use_llm, monkeypatch):
 
     monkeypatch.setattr(advisory_agent, "_fetch_image_bytes", fail)
     llm = use_llm(photo_tool_call(), AIMessage(content="Please resend the photo."))
-    advisory_agent.run_agent_turn(PHONE, image_url="https://example.test/photo")
+    advisory_agent.run_agent_turn(PHONE, image_url="https://graph.facebook.com/v25.0/123")
 
     assert "resend" in llm.calls[-1][-1].content
 

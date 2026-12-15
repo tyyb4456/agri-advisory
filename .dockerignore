@@ -1,4 +1,9 @@
 .env
+.env.*
+create_admin.py
+.weather_cache.sqlite
+FIX_PLAN.md
+PROJECT_AUDIT_REPORT.md
 .git
 .gitignore
 __pycache__

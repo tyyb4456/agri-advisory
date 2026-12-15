@@ -37,4 +37,3 @@ class AdvisoryCreate(BaseModel):
     """Body for submitting a text-only advisory request (no image)."""
     farmer_phone: str
     query_text: str
-    channel: str = "web"

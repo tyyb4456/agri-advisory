@@ -5,48 +5,23 @@ import uuid
 from datetime import datetime, timedelta
 
 import pytest
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import NullPool
 
-from app.api.routes import advisory as advisory_routes
-from app.api.routes import detections, webhooks
-from app.core.dependencies import get_db, get_redis
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.services import advisory_agent
 from app.tasks import advisory_tasks
-from fakes import FakeQueue
+from fakes import FakeQueue, post_signed, whatsapp_payload
 
 PHONE = "+923001234567"
 PHOTO = "cGhvdG8="
 DEDUPE_KEY = "whatsapp:processed:wamid.1"
 DAY = 24 * 60 * 60
-
-
-class FakeRedis:
-    def __init__(self):
-        self.ttls = {}
-        self.counts = {}
-
-    async def set(self, key, value, nx=False, ex=None):
-        if nx and key in self.ttls:
-            return None
-        self.ttls[key] = ex
-        return True
-
-    async def expire(self, key, seconds):
-        self.ttls[key] = seconds
-
-    async def delete(self, key):
-        self.ttls.pop(key, None)
-
-    async def incr(self, key):
-        self.counts[key] = self.counts.get(key, 0) + 1
-        return self.counts[key]
+LOCATION = {
+    "type": "location",
+    "location": {"latitude": 31.5, "longitude": 74.3},
+}
 
 
 @pytest.fixture
@@ -69,31 +44,6 @@ def turns(monkeypatch):
 
     monkeypatch.setattr(advisory_agent, "run_agent_turn", fake_turn)
     return seen
-
-
-@pytest.fixture
-def redis():
-    return FakeRedis()
-
-
-@pytest.fixture
-def client(engine, redis):
-    async_engine = create_async_engine(
-        str(engine.url).replace("sqlite:", "sqlite+aiosqlite:"), poolclass=NullPool
-    )
-    make_session = async_sessionmaker(async_engine, expire_on_commit=False)
-
-    async def test_db():
-        async with make_session() as session:
-            yield session
-
-    app = FastAPI()
-    app.include_router(webhooks.router)
-    app.include_router(advisory_routes.router, prefix="/advisory")
-    app.include_router(detections.router, prefix="/detections")
-    app.dependency_overrides[get_db] = test_db
-    app.dependency_overrides[get_redis] = lambda: redis
-    return TestClient(app, raise_server_exceptions=False)
 
 
 @pytest.fixture
@@ -132,9 +82,8 @@ def add_row(engine, farmer):
     return _add
 
 
-def send(client, **overrides):
-    message = {"message_id": "wamid.1", "from": PHONE, "text": "hello", **overrides}
-    return client.post("/webhook", json=message)
+def send(client, **content):
+    return post_signed(client, whatsapp_payload(PHONE, **content))
 
 
 # ── Webhook ───────────────────────────────────────────────────
@@ -143,11 +92,11 @@ def test_registered_message_survives_queue_failure(
     client, queue, redis, farmer, rows, turns, sent
 ):
     queue.broken = True
-    assert send(client, latitude=31.5, longitude=74.3).status_code == 503
+    assert send(client, **LOCATION).status_code == 503
     assert DEDUPE_KEY not in redis.ttls
 
     queue.broken = False
-    assert send(client, latitude=31.5, longitude=74.3).status_code == 200
+    assert send(client, **LOCATION).status_code == 200
     queue.work()
 
     assert [row.status for row in rows()] == [AdvisoryStatus.completed]
@@ -327,13 +276,13 @@ def test_retry_still_runs_when_row_could_not_be_reset(
 
 def ask(client):
     return client.post(
-        "/advisory/", json={"farmer_phone": PHONE, "query_text": "question"}
+        "/api/v1/advisory/", json={"farmer_phone": PHONE, "query_text": "question"}
     )
 
 
 def scan(client):
     return client.post(
-        "/detections/scan",
+        "/api/v1/detections/scan",
         data={"farmer_phone": PHONE},
         files={"image": ("leaf.jpg", b"x" * 2000, "image/jpeg")},
     )
@@ -341,7 +290,7 @@ def scan(client):
 
 @pytest.mark.parametrize("submit", [ask, scan])
 def test_web_queue_failure_returns_503_and_fails_the_row(
-    client, queue, farmer, rows, submit
+    client, queue, farmer, rows, submit, portal_on
 ):
     queue.broken = True
     response = submit(client)
@@ -353,7 +302,7 @@ def test_web_queue_failure_returns_503_and_fails_the_row(
 
 
 @pytest.mark.parametrize("submit", [ask, scan])
-def test_web_request_is_queued(client, queue, farmer, rows, submit):
+def test_web_request_is_queued(client, queue, farmer, rows, submit, portal_on):
     response = submit(client)
     assert response.status_code in (200, 202)
     assert len(queue.jobs) == 1

@@ -8,6 +8,9 @@ Who uses what:
   POST /advisory/                        → farmer portal text-only queries
   GET  /advisory/status/{id}             → farmer portal polling scan results
   GET  /advisory/                        → dashboard (extension workers only)
+
+The farmer portal endpoints have no login, so they return 404 unless
+FARMER_PORTAL_ENABLED is set.
 """
 
 import uuid
@@ -19,7 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc, func
 
-from app.core.dependencies import get_db, require_extension_worker
+from app.core.dependencies import get_db, require_extension_worker, require_farmer_portal
 from app.core.rate_limit import RateLimit
 from app.api.queueing import queue_web_advisory
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
@@ -29,13 +32,17 @@ from app.schemas.advisory import AdvisoryHistoryItem, AdvisoryDetail, AdvisoryCr
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-# Farmer-facing endpoints are public but rate-limited
+# Farmer-facing endpoints have no login but are rate-limited
 _farmer_read_limit  = RateLimit(times=30, seconds=60)   # 30 reads/min per IP
 _farmer_write_limit = RateLimit(times=5,  seconds=60)   # 5 submissions/min per IP
 
 
 # ── 1. Farmer's advisory history ─────────────────────────────
-@router.get("/farmer/{farmer_phone}", response_model=list[AdvisoryHistoryItem])
+@router.get(
+    "/farmer/{farmer_phone}",
+    response_model=list[AdvisoryHistoryItem],
+    dependencies=[Depends(require_farmer_portal)],
+)
 async def get_farmer_advisory_history(
     farmer_phone: str,
     request: Request,
@@ -97,6 +104,7 @@ async def get_farmer_advisory_history(
 @router.get(
     "/farmer/{farmer_phone}/{advisory_id}",
     response_model=AdvisoryDetail,
+    dependencies=[Depends(require_farmer_portal)],
 )
 async def get_advisory_detail(
     farmer_phone: str,
@@ -149,7 +157,7 @@ async def get_advisory_detail(
 
 
 # ── 3. Submit a text-only advisory (no image) ─────────────────
-@router.post("/", status_code=202)
+@router.post("/", status_code=202, dependencies=[Depends(require_farmer_portal)])
 async def submit_advisory(
     payload: AdvisoryCreate,
     request: Request,
@@ -178,7 +186,7 @@ async def submit_advisory(
     advisory = AdvisoryRequest(
         farmer_phone=payload.farmer_phone,
         query_text=payload.query_text.strip(),
-        channel=payload.channel,
+        channel="web",
         status=AdvisoryStatus.pending,
     )
     db.add(advisory)
@@ -197,7 +205,7 @@ async def submit_advisory(
 
 
 # ── 4. Poll advisory status ───────────────────────────────────
-@router.get("/status/{advisory_id}")
+@router.get("/status/{advisory_id}", dependencies=[Depends(require_farmer_portal)])
 async def get_advisory_status(
     advisory_id: str,
     request: Request,

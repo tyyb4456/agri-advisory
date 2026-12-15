@@ -11,15 +11,21 @@ os.environ.update(
     WHATSAPP_TOKEN="",
     WHATSAPP_PHONE_NUMBER_ID="",
     WHATSAPP_VERIFY_TOKEN="test-verify",
+    WHATSAPP_APP_SECRET="test-app-secret",
+    FARMER_PORTAL_ENABLED="false",
     LANGSMITH_TRACING="false",
     LANGCHAIN_TRACING_V2="false",
 )
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import NullPool
+
+from fakes import FakeAsyncRedis
 
 
 @compiles(JSONB, "sqlite")
@@ -42,6 +48,38 @@ def engine(monkeypatch, tmp_path):
         monkeypatch.setattr(module, "sync_engine", test_engine)
     yield test_engine
     test_engine.dispose()
+
+
+@pytest.fixture
+def redis():
+    return FakeAsyncRedis()
+
+
+@pytest.fixture
+def client(engine, redis):
+    """The real app, using the test database and a fake Redis."""
+    from app.core.dependencies import get_db, get_redis
+    from app.main import app
+
+    async_engine = create_async_engine(
+        str(engine.url).replace("sqlite:", "sqlite+aiosqlite:"), poolclass=NullPool
+    )
+    make_session = async_sessionmaker(async_engine, expire_on_commit=False)
+
+    async def test_db():
+        async with make_session() as session:
+            yield session
+
+    app.dependency_overrides.update({get_db: test_db, get_redis: lambda: redis})
+    yield TestClient(app, raise_server_exceptions=False)
+    app.dependency_overrides.clear()
+
+
+@pytest.fixture
+def portal_on(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "FARMER_PORTAL_ENABLED", True)
 
 
 @pytest.fixture

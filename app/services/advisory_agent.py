@@ -53,11 +53,21 @@ redis_client = redis_lib.Redis.from_url(settings.REDIS_URL, decode_responses=Tru
 HISTORY_TTL = 60 * 60 * 24 * 7   # 7 days
 HISTORY_LIMIT = 40               # keep last 20 user/assistant pairs
 
+# The only hosts that may receive the WhatsApp token: one for looking up a photo,
+# one for downloading it.
+GRAPH_HOST = "graph.facebook.com"
+MEDIA_HOST = "lookaside.fbsbx.com"
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+
 
 # ── Errors ────────────────────────────────────────────────────
 
 class EmptyAgentReply(RuntimeError):
     """The agent finished without producing any text for the farmer."""
+
+
+class ImageRefused(RuntimeError):
+    """The photo is not on an allowed Meta host, or is too large."""
 
 
 def is_permanent_error(exc: Exception) -> bool:
@@ -70,7 +80,7 @@ def _is_dead_link(exc: Exception) -> bool:
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
         return 400 <= status < 500 and status not in (408, 429)
-    return isinstance(exc, (httpx.InvalidURL, httpx.UnsupportedProtocol))
+    return isinstance(exc, ImageRefused)
 
 
 # ── Conversation memory ───────────────────────────────────────
@@ -201,6 +211,25 @@ def _load_profile(phone: str) -> Optional[dict]:
         }
 
 
+def _require_meta_url(url: Optional[str], host: str) -> httpx.URL:
+    """Return the parsed URL if it is plain HTTPS on exactly this host."""
+    try:
+        parsed = httpx.URL(url or "")
+    except httpx.InvalidURL as exc:
+        raise ImageRefused("Invalid photo URL") from exc
+    if (
+        parsed.scheme != "https"
+        or parsed.host != host
+        or parsed.port is not None
+        or parsed.userinfo
+    ):
+        raise ImageRefused(
+            f"Photo URL must be on https://{host}, "
+            f"got {parsed.scheme or 'no scheme'}://{parsed.host or 'no host'}"
+        )
+    return parsed
+
+
 def _fetch_image_bytes(
     image_url: Optional[str],
     image_b64: Optional[str],
@@ -212,27 +241,24 @@ def _fetch_image_bytes(
     if not image_url:
         return None, None
 
-    if "graph.facebook.com" in image_url and settings.WHATSAPP_TOKEN:
-        with httpx.Client(timeout=15.0) as client:
-            meta_resp = client.get(
-                image_url,
-                headers={"Authorization": f"Bearer {settings.WHATSAPP_TOKEN}"},
-            )
-            meta_resp.raise_for_status()
-            cdn_url = meta_resp.json().get("url", image_url)
+    lookup_url = _require_meta_url(image_url, GRAPH_HOST)
+    if not settings.WHATSAPP_TOKEN:
+        raise ImageRefused("WHATSAPP_TOKEN is not set")
 
-            img_resp = client.get(
-                cdn_url,
-                headers={"Authorization": f"Bearer {settings.WHATSAPP_TOKEN}"},
-            )
+    # Redirects stay off (the httpx default), so the token cannot be sent elsewhere.
+    headers = {"Authorization": f"Bearer {settings.WHATSAPP_TOKEN}"}
+    with httpx.Client(timeout=15.0, headers=headers) as client:
+        meta_resp = client.get(lookup_url)
+        meta_resp.raise_for_status()
+        media_url = _require_meta_url(meta_resp.json().get("url"), MEDIA_HOST)
+
+        img_bytes = bytearray()
+        with client.stream("GET", media_url) as img_resp:
             img_resp.raise_for_status()
-            img_bytes = img_resp.content
-            content_type = img_resp.headers.get("content-type", "image/jpeg")
-    else:
-        with httpx.Client(timeout=15.0) as client:
-            img_resp = client.get(image_url)
-            img_resp.raise_for_status()
-            img_bytes = img_resp.content
+            for chunk in img_resp.iter_bytes():
+                img_bytes += chunk
+                if len(img_bytes) > MAX_IMAGE_BYTES:
+                    raise ImageRefused("Photo is larger than 10 MB")
             content_type = img_resp.headers.get("content-type", "image/jpeg")
 
     if "png" in content_type:
