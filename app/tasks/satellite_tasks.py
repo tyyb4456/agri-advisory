@@ -1,8 +1,9 @@
 # app/tasks/satellite_tasks.py
 
 import logging
-from datetime import datetime
-from sqlalchemy import create_engine, select
+import uuid
+from datetime import datetime, timedelta
+from sqlalchemy import create_engine, or_, select, update
 from sqlalchemy.orm import Session
 from app.tasks.celery_app import celery_app
 from app.core.config import settings
@@ -14,69 +15,115 @@ sync_engine = create_engine(
 )
 
 
+# A field updated more recently than this is skipped, so queueing it twice in one
+# night cannot change its score twice.
+UPDATE_INTERVAL = timedelta(hours=12)
+
+
 @celery_app.task(bind=True, max_retries=3)
 def update_field_health_snapshots(self):
     """
     Runs nightly via Celery Beat.
-    Fetches weather + estimates NDVI for every active field.
+    Queues one update_field_health task per active field that has coordinates.
     """
     try:
         from app.models.field import Field
-        from app.services.satellite import get_weather_for_field, estimate_ndvi
 
         with Session(sync_engine) as db:
-            fields = db.execute(
-                select(Field).where(Field.is_active == True)
+            field_ids = db.execute(
+                select(Field.id).where(
+                    Field.is_active == True,
+                    Field.latitude.isnot(None),
+                    Field.longitude.isnot(None),
+                )
             ).scalars().all()
 
-            logger.info(f"Updating health for {len(fields)} fields")
+        for field_id in field_ids:
+            update_field_health.delay(str(field_id))
 
-            for field in fields:
-                if field.latitude is None or field.longitude is None:
-                    logger.warning(f"Field {field.id} has no coordinates, skipping")
-                    continue
-
-                weather = get_weather_for_field(field.latitude, field.longitude)
-                if not weather:
-                    logger.warning(f"No weather data for field {field.id}, skipping")
-                    continue
-
-                new_ndvi = estimate_ndvi(
-                    crop_type=field.crop_type,
-                    weather=weather,
-                    current_ndvi=field.ndvi_score,
-                )
-
-                # Trigger alert if NDVI dropped >15% vs last known value
-                if field.ndvi_score and (field.ndvi_score - new_ndvi) >= 0.15:
-                    logger.warning(
-                        f"NDVI DROP — Field {field.name} ({field.farmer_phone}): "
-                        f"{field.ndvi_score:.2f} → {new_ndvi:.2f}"
-                    )
-                    # Pass farmer's preferred language so the message is localised
-                    check_ndvi_alert.delay(
-                        str(field.id),
-                        new_ndvi,
-                        field.ndvi_score,
-                        field.farmer_phone,
-                        field.name,
-                        field.crop_type,
-                    )
-
-                field.ndvi_score = new_ndvi
-                field.ndvi_updated_at = datetime.utcnow()
-
-                logger.info(
-                    f"Field '{field.name}' updated — "
-                    f"NDVI: {new_ndvi}, Temp: {weather.get('temperature_c')}°C"
-                )
-
-            db.commit()
-            logger.info("Field health snapshot update complete")
+        logger.info(f"Queued health updates for {len(field_ids)} fields")
+        return {"queued": len(field_ids)}
 
     except Exception as exc:
-        logger.error(f"Satellite task failed: {exc}")
+        # Fields queued before the failure are queued again; see UPDATE_INTERVAL.
+        logger.error(f"Could not queue field health updates: {exc}")
         raise self.retry(exc=exc, countdown=60 * 10)
+
+
+@celery_app.task(bind=True, max_retries=3)
+def update_field_health(self, field_id: str):
+    """Fetch weather and store a new NDVI estimate for one field."""
+    from app.models.field import Field
+    from app.services.satellite import get_weather_for_field, estimate_ndvi
+
+    try:
+        stale_before = datetime.utcnow() - UPDATE_INTERVAL
+
+        with Session(sync_engine, expire_on_commit=False) as db:
+            field = db.get(Field, uuid.UUID(field_id))
+
+        if (
+            field is None
+            or not field.is_active
+            or field.latitude is None
+            or field.longitude is None
+        ):
+            return {"status": "skipped"}
+        if field.ndvi_updated_at and field.ndvi_updated_at >= stale_before:
+            return {"status": "already_updated"}
+
+        weather = get_weather_for_field(field.latitude, field.longitude)
+        if not weather:
+            raise RuntimeError("No weather data")
+
+        old_ndvi = field.ndvi_score
+        new_ndvi = estimate_ndvi(
+            crop_type=field.crop_type,
+            weather=weather,
+            current_ndvi=old_ndvi,
+        )
+
+        with Session(sync_engine) as db:
+            # Checked again here in case a duplicate task finished first.
+            saved = db.execute(
+                update(Field)
+                .where(
+                    Field.id == field.id,
+                    or_(
+                        Field.ndvi_updated_at.is_(None),
+                        Field.ndvi_updated_at < stale_before,
+                    ),
+                )
+                .values(ndvi_score=new_ndvi, ndvi_updated_at=datetime.utcnow())
+            ).rowcount
+            db.commit()
+        if not saved:
+            return {"status": "already_updated"}
+
+        # Trigger alert if NDVI dropped >15% vs last known value
+        if old_ndvi and (old_ndvi - new_ndvi) >= 0.15:
+            logger.warning(
+                f"NDVI DROP — Field {field.name} ({field.farmer_phone}): "
+                f"{old_ndvi:.2f} → {new_ndvi:.2f}"
+            )
+            check_ndvi_alert.delay(
+                field_id,
+                new_ndvi,
+                old_ndvi,
+                field.farmer_phone,
+                field.name,
+                field.crop_type,
+            )
+
+        logger.info(
+            f"Field '{field.name}' updated — "
+            f"NDVI: {new_ndvi}, Temp: {weather.get('temperature_c')}°C"
+        )
+        return {"status": "updated"}
+
+    except Exception as exc:
+        logger.error(f"Health update failed for field {field_id}: {exc}")
+        raise self.retry(exc=exc, countdown=300 * (2 ** self.request.retries))
 
 
 @celery_app.task

@@ -28,7 +28,9 @@ celery_app.conf.update(
         "app.tasks.advisory_tasks.cleanup_stuck_advisories":    {"queue": "default"},
         "app.tasks.advisory_tasks.purge_stale_image_blobs":     {"queue": "default"},
         "app.tasks.satellite_tasks.update_field_health_snapshots": {"queue": "default"},
+        "app.tasks.satellite_tasks.update_field_health":           {"queue": "default"},
         "app.tasks.report_tasks.generate_weekly_farmer_reports":   {"queue": "default"},
+        "app.tasks.report_tasks.send_farmer_report":               {"queue": "default"},
     },
 
     beat_schedule={

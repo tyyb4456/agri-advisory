@@ -1,7 +1,10 @@
 # app/tasks/report_tasks.py
 
 import logging
+import uuid
 from datetime import datetime, timedelta
+
+import redis as redis_lib
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from app.tasks.celery_app import celery_app
@@ -14,55 +17,74 @@ sync_engine = create_engine(
 )
 
 
+redis_client = redis_lib.Redis.from_url(settings.REDIS_URL, decode_responses=True)
+
+# Longer than a week, so a key always outlives the week it belongs to.
+REPORT_KEY_TTL = 60 * 60 * 24 * 8
+
+
 @celery_app.task(bind=True, max_retries=3)
 def generate_weekly_farmer_reports(self):
     """
     Runs every Sunday at 8am Karachi time.
-    Generates and sends a weekly summary to each active farmer via WhatsApp.
+    Queues one send_farmer_report task per active farmer.
     """
     try:
         from app.models.farmer import Farmer
 
         with Session(sync_engine) as db:
-            farmers = db.execute(
-                select(Farmer).where(Farmer.is_active == True)
+            farmer_ids = db.execute(
+                select(Farmer.id).where(Farmer.is_active == True)
             ).scalars().all()
 
-            logger.info(f"Sending weekly reports to {len(farmers)} farmers")
+        week = datetime.utcnow().strftime("%G-W%V")
+        for farmer_id in farmer_ids:
+            send_farmer_report.delay(str(farmer_id), week)
 
-            sent     = 0
-            failed   = 0
-            skipped  = 0
-
-            for farmer in farmers:
-                try:
-                    report = build_farmer_report(db, farmer)
-
-                    # Only send if there's something worth reporting
-                    # (skip farmers with no fields AND no advisories this week)
-                    if report is None:
-                        skipped += 1
-                        continue
-
-                    _send_whatsapp(farmer.phone_number, report)
-                    sent += 1
-
-                except Exception as e:
-                    # One farmer failing shouldn't stop the rest
-                    logger.error(
-                        f"Failed to send report to {farmer.phone_number}: {e}"
-                    )
-                    failed += 1
-                    continue
-
-            logger.info(
-                f"Weekly reports complete — "
-                f"sent: {sent}, failed: {failed}, skipped: {skipped}"
-            )
+        logger.info(f"Queued weekly reports for {len(farmer_ids)} farmers")
+        return {"queued": len(farmer_ids)}
 
     except Exception as exc:
-        logger.error(f"Report task failed: {exc}")
+        # Farmers queued before the failure are queued again, but each one gets
+        # a single report per week.
+        logger.error(f"Could not queue weekly reports: {exc}")
         raise self.retry(exc=exc, countdown=60 * 5)
+
+
+@celery_app.task(bind=True, max_retries=3)
+def send_farmer_report(self, farmer_id: str, week: str):
+    """Build and send one farmer's report, at most once per week."""
+    from app.models.farmer import Farmer
+
+    key = f"report:weekly:{week}:{farmer_id}"
+    claimed = False
+    try:
+        claimed = bool(redis_client.set(key, "1", nx=True, ex=REPORT_KEY_TTL))
+        if not claimed:
+            return {"status": "already_sent"}
+
+        with Session(sync_engine) as db:
+            farmer = db.get(Farmer, uuid.UUID(farmer_id))
+            if farmer is None or not farmer.is_active:
+                return {"status": "skipped"}
+            phone  = farmer.phone_number
+            report = build_farmer_report(db, farmer)
+
+        # Nothing worth reporting: no fields and no advisories this week
+        if report is None:
+            return {"status": "skipped"}
+
+        _send_whatsapp(phone, report)
+        return {"status": "sent"}
+
+    except Exception as exc:
+        logger.error(f"Weekly report failed for farmer {farmer_id}: {exc}")
+        if claimed:
+            try:
+                redis_client.delete(key)   # let the retry send it
+            except Exception as redis_exc:
+                logger.error(f"Could not release {key}: {redis_exc}")
+        raise self.retry(exc=exc, countdown=60 * (2 ** self.request.retries))
 
 
 def build_farmer_report(db: Session, farmer) -> str | None:
@@ -105,36 +127,13 @@ def build_farmer_report(db: Session, farmer) -> str | None:
     )
     lines.append("")
 
-    # ── Field health section ──────────────────────────────────
+    # ── Fields section ────────────────────────────────────────
+    # The stored ndvi_score is a guess from weather, not a measurement, so it
+    # must not be presented to farmers as the health of their crop.
     if fields:
-        lines.append("📊 *فصل کی صحت (Field Health):*")
+        lines.append("🌾 *آپ کے کھیت (Your Fields):*")
         for field in fields:
-            ndvi = field.ndvi_score
-            if ndvi is None:
-                health_ur, health_en = "معلوم نہیں", "Unknown"
-                icon = "❓"
-            elif ndvi >= 0.6:
-                health_ur, health_en = "اچھی", "Good"
-                icon = "✅"
-            elif ndvi >= 0.4:
-                health_ur, health_en = "درمیانی", "Moderate"
-                icon = "⚠️"
-            else:
-                health_ur, health_en = "خراب", "Poor"
-                icon = "🔴"
-
-            ndvi_str = f"{ndvi:.2f}" if ndvi else "N/A"
-            lines.append(
-                f"  • {field.name} ({field.crop_type}): "
-                f"{icon} {health_ur} / {health_en} | NDVI: {ndvi_str}"
-            )
-
-            # Flag poor health fields urgently
-            if ndvi is not None and ndvi < 0.4:
-                lines.append(
-                    f"    ⚠️ اس کھیت پر فوری توجہ دیں!"
-                    f" / This field needs immediate attention!"
-                )
+            lines.append(f"  • {field.name} ({field.crop_type})")
     else:
         lines.append("کوئی کھیت رجسٹر نہیں ہے۔ / No fields registered.")
 
@@ -161,13 +160,8 @@ def build_farmer_report(db: Session, farmer) -> str | None:
 
     # ── Summary stats ─────────────────────────────────────────
     lines.append("---")
-    lines.append(f"📍 Fields monitored: {len(fields)}")
+    lines.append(f"📍 Fields registered: {len(fields)}")
     lines.append(f"💬 Advisories received: {len(advisories)}")
-
-    ndvi_scores = [f.ndvi_score for f in fields if f.ndvi_score is not None]
-    if ndvi_scores:
-        avg = sum(ndvi_scores) / len(ndvi_scores)
-        lines.append(f"🌱 Avg field health (NDVI): {avg:.2f}")
 
     lines.append("")
     lines.append(

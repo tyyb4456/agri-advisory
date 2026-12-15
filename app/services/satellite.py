@@ -3,6 +3,7 @@
 import logging
 import openmeteo_requests
 import requests_cache
+from celery.exceptions import SoftTimeLimitExceeded
 from retry_requests import retry
 from datetime import date, timedelta
 
@@ -62,6 +63,8 @@ def get_weather_for_field(latitude: float, longitude: float) -> dict:
         logger.info(f"Weather fetched for ({latitude}, {longitude}): {weather['temperature_c']}°C")
         return weather
 
+    except SoftTimeLimitExceeded:
+        raise   # the task is out of time, which is not a weather failure
     except Exception as e:
         logger.error(f"Weather fetch failed for ({latitude}, {longitude}): {e}")
         return {}

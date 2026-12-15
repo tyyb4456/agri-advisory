@@ -19,6 +19,7 @@ from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.services import advisory_agent
 from app.tasks import advisory_tasks
+from fakes import FakeQueue
 
 PHONE = "+923001234567"
 PHOTO = "cGhvdG8="
@@ -48,37 +49,13 @@ class FakeRedis:
         return self.counts[key]
 
 
-class FakeQueue:
-    """Stands in for the Celery broker."""
-
-    def __init__(self):
-        self.broken = False
-        self.jobs = []
-
-    def delay_for(self, task):
-        def delay(*args, **kwargs):
-            if self.broken:
-                raise ConnectionError("broker down")
-            self.jobs.append((task, args, kwargs))
-
-        return delay
-
-    def work(self):
-        """Run everything queued so far, as a worker would."""
-        jobs, self.jobs = self.jobs, []
-        for task, args, kwargs in jobs:
-            task.apply(args=args, kwargs=kwargs)
-
-
 @pytest.fixture
 def queue(monkeypatch):
-    fake = FakeQueue()
-    for task in (
+    return FakeQueue().replace(
+        monkeypatch,
         advisory_tasks.process_advisory_request,
         advisory_tasks.process_whatsapp_message,
-    ):
-        monkeypatch.setattr(task, "delay", fake.delay_for(task))
-    return fake
+    )
 
 
 @pytest.fixture

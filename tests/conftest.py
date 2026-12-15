@@ -32,14 +32,14 @@ def engine(monkeypatch, tmp_path):
     """A fresh SQLite database, used by the tasks, the agent and the API."""
     from app.models import Base
     from app.services import advisory_agent
-    from app.tasks import advisory_tasks
+    from app.tasks import advisory_tasks, report_tasks, satellite_tasks
 
     test_engine = create_engine(
         f"sqlite:///{(tmp_path / 'test.db').as_posix()}", poolclass=NullPool
     )
     Base.metadata.create_all(test_engine)
-    monkeypatch.setattr(advisory_tasks, "sync_engine", test_engine)
-    monkeypatch.setattr(advisory_agent, "sync_engine", test_engine)
+    for module in (advisory_agent, advisory_tasks, report_tasks, satellite_tasks):
+        monkeypatch.setattr(module, "sync_engine", test_engine)
     yield test_engine
     test_engine.dispose()
 
