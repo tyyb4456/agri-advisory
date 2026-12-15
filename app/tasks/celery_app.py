@@ -55,4 +55,16 @@ celery_app.conf.update(
     task_time_limit=90,
     worker_prefetch_multiplier=1,
     task_acks_late=True,
+
+    # Fail fast when Redis is down. Callers handle the error, and waiting would
+    # block the API. Nothing reads task results, and storing them made .delay()
+    # hang for about a minute during an outage.
+    task_ignore_result=True,
+    task_publish_retry_policy={
+        "max_retries": 1,
+        "interval_start": 0,
+        "interval_step": 0.2,
+        "interval_max": 0.2,
+    },
+    broker_transport_options={"socket_connect_timeout": 3},
 )

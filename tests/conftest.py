@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.compiler import compiles
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool
 
 
 @compiles(JSONB, "sqlite")
@@ -28,16 +28,14 @@ def _jsonb_as_json(_type, _compiler, **_kw):
 
 
 @pytest.fixture
-def engine(monkeypatch):
-    """A fresh in-memory database, used by both the tasks and the agent."""
+def engine(monkeypatch, tmp_path):
+    """A fresh SQLite database, used by the tasks, the agent and the API."""
     from app.models import Base
     from app.services import advisory_agent
     from app.tasks import advisory_tasks
 
     test_engine = create_engine(
-        "sqlite://",
-        poolclass=StaticPool,
-        connect_args={"check_same_thread": False},
+        f"sqlite:///{(tmp_path / 'test.db').as_posix()}", poolclass=NullPool
     )
     Base.metadata.create_all(test_engine)
     monkeypatch.setattr(advisory_tasks, "sync_engine", test_engine)

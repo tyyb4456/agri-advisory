@@ -12,7 +12,7 @@ from app.core.dependencies import get_db
 from app.core.rate_limit import disease_scan_limit
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
-from app.tasks.advisory_tasks import process_advisory_request
+from app.api.queueing import queue_web_advisory
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -91,7 +91,7 @@ async def scan_crop_image(
     await db.commit()
     await db.refresh(advisory)
 
-    process_advisory_request.delay(str(advisory.id))
+    await queue_web_advisory(advisory, db)
 
     logger.info(f"Disease scan enqueued for {farmer_phone}: {advisory.id}")
 

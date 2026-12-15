@@ -21,6 +21,7 @@ from sqlalchemy import select, desc, func
 
 from app.core.dependencies import get_db, require_extension_worker
 from app.core.rate_limit import RateLimit
+from app.api.queueing import queue_web_advisory
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.schemas.advisory import AdvisoryHistoryItem, AdvisoryDetail, AdvisoryCreate
@@ -161,8 +162,6 @@ async def submit_advisory(
 
     202 Accepted means "queued, not yet complete."
     """
-    from app.tasks.advisory_tasks import process_advisory_request
-
     # Validate farmer exists
     farmer = await db.scalar(
         select(Farmer).where(
@@ -186,7 +185,7 @@ async def submit_advisory(
     await db.commit()
     await db.refresh(advisory)
 
-    process_advisory_request.delay(str(advisory.id))
+    await queue_web_advisory(advisory, db)
 
     logger.info(f"Text advisory queued: {advisory.id} for {payload.farmer_phone}")
 

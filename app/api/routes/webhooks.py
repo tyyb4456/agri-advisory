@@ -29,6 +29,12 @@ from app.tasks.advisory_tasks import (
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
+# How long a message ID is remembered. The key starts with the short TTL and is
+# extended once the message is queued, so a crash in between cannot block
+# WhatsApp's redelivery for a whole day.
+DEDUPE_PENDING_TTL = 60
+DEDUPE_TTL = 86400
+
 
 # ── WhatsApp webhook verification (GET) ───────────────────────
 @router.get("/webhook")
@@ -88,6 +94,34 @@ async def receive_whatsapp(
     if not message:
         return {"status": "ok"}
 
+    # ── 2. Idempotency ────────────────────────────────────────
+    # Redis guard covers messages that never create an AdvisoryRequest
+    # (unregistered farmers). The DB check still protects advisories.
+    dedupe_key = f"whatsapp:processed:{message['message_id']}"
+    if not await redis.set(dedupe_key, "1", nx=True, ex=DEDUPE_PENDING_TTL):
+        return {"status": "ok", "note": "already processed"}
+
+    try:
+        result = await _queue_message(message, db)
+    except Exception as exc:
+        # Forget the message and return an error so WhatsApp sends it again.
+        logger.exception(f"Could not queue message {message['message_id']}")
+        try:
+            await redis.delete(dedupe_key)
+        except Exception as redis_exc:
+            logger.error(f"Could not release {dedupe_key}: {redis_exc}")
+        raise HTTPException(status_code=503, detail="Could not queue message") from exc
+
+    try:
+        await redis.expire(dedupe_key, DEDUPE_TTL)
+    except Exception as exc:
+        # Already queued, so do not report an error and trigger a resend.
+        logger.warning(f"Could not extend {dedupe_key}: {exc}")
+    return result
+
+
+async def _queue_message(message: dict, db: AsyncSession) -> dict:
+    """Store the message if the farmer is registered, then queue an agent turn."""
     message_id   = message["message_id"]
     farmer_phone = message["from_number"]
     text         = message.get("text") or ""
@@ -96,18 +130,22 @@ async def receive_whatsapp(
     longitude    = message.get("longitude")
     msg_type     = message.get("type", "text")   # "text" | "image" | "location"
 
-    # ── 2. Idempotency ────────────────────────────────────────
-    # Redis guard covers messages that never create an AdvisoryRequest
-    # (unregistered farmers). The DB check still protects advisories.
-    dedupe_key = f"whatsapp:processed:{message_id}"
-    if not await redis.set(dedupe_key, "1", nx=True, ex=86400):
-        return {"status": "ok", "note": "already processed"}
-
-    existing = await db.execute(
-        select(AdvisoryRequest).where(AdvisoryRequest.message_id == message_id)
-    )
-    if existing.scalar_one_or_none():
-        return {"status": "ok", "note": "already processed"}
+    existing = (
+        await db.execute(
+            select(AdvisoryRequest.id, AdvisoryRequest.status).where(
+                AdvisoryRequest.message_id == message_id
+            )
+        )
+    ).one_or_none()
+    if existing:
+        if existing.status != AdvisoryStatus.pending:
+            return {"status": "ok", "note": "already processed"}
+        # Saved earlier, but queueing failed. A duplicate job is harmless
+        # because the task lets only one worker claim the row.
+        process_advisory_request.delay(
+            str(existing.id), latitude=latitude, longitude=longitude
+        )
+        return {"status": "ok", "flow": "advisory", "advisory_id": str(existing.id)}
 
     # ── 3. One agent handles onboarding and advice ────────────
     registered = await db.scalar(

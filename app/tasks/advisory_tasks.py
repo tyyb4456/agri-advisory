@@ -21,6 +21,12 @@ FAILURE_REPLY = (
     "Please try again in a few minutes."
 )
 
+# A pending row older than this was probably never queued. It must be longer than
+# the longest retry delay of process_advisory_request (120s).
+REQUEUE_AFTER = timedelta(minutes=10)
+# Past this age an answer is no longer useful to the farmer.
+PENDING_EXPIRES_AFTER = timedelta(hours=24)
+
 
 @celery_app.task(bind=True, max_retries=3, queue="advisory")
 def process_advisory_request(
@@ -28,9 +34,14 @@ def process_advisory_request(
     advisory_request_id: str,
     latitude: float | None = None,
     longitude: float | None = None,
+    reclaim: bool = False,
 ):
     """
     Process one advisory request end-to-end through the conversational agent.
+
+    The same request may be queued more than once, so a worker must claim the
+    row (pending → processing) before answering. `reclaim` is set on a retry
+    whose row could not be put back to pending.
 
     Status machine:
         pending → processing → completed  (image_b64 cleared here + by DB trigger)
@@ -53,25 +64,17 @@ def process_advisory_request(
             f"(attempt {self.request.retries + 1})"
         )
 
-        with Session(sync_engine) as db:
-            advisory = db.execute(
-                select(AdvisoryRequest).where(
-                    AdvisoryRequest.id == uuid.UUID(advisory_request_id)
-                )
-            ).scalar_one_or_none()
-
-            if not advisory:
-                logger.error(f"Advisory {advisory_request_id} not found")
-                return
-
-            if advisory.status in (AdvisoryStatus.completed, AdvisoryStatus.failed):
-                logger.info(
-                    f"Advisory {advisory_request_id} already {advisory.status.value}"
-                )
-                return
-
-            advisory.status = AdvisoryStatus.processing
-            db.commit()
+        # A redelivered job means its previous worker died while processing.
+        redelivered = (self.request.delivery_info or {}).get("redelivered", False)
+        if not _claim_advisory(
+            uuid.UUID(advisory_request_id),
+            allow_processing=reclaim or bool(redelivered),
+        ):
+            logger.info(
+                f"Advisory {advisory_request_id} is missing, finished or "
+                f"being handled by another worker"
+            )
+            return
 
         with Session(sync_engine) as db:
             advisory = db.execute(
@@ -137,12 +140,16 @@ def process_advisory_request(
                 _send_whatsapp_reply(whatsapp_phone, FAILURE_REPLY)
             return {"status": "failed", "request_id": advisory_request_id}
         else:
-            _set_pending_for_retry(advisory_request_id)
+            was_reset = _set_pending_for_retry(advisory_request_id)
             countdown = 30 * (2 ** self.request.retries)
             logger.info(
                 f"Retrying advisory {advisory_request_id} in {countdown}s"
             )
-            raise self.retry(exc=exc, countdown=countdown)
+            raise self.retry(
+                exc=exc,
+                countdown=countdown,
+                kwargs={**(self.request.kwargs or {}), "reclaim": not was_reset},
+            )
 
 
 @celery_app.task(bind=True, max_retries=2, queue="advisory")
@@ -191,6 +198,7 @@ def cleanup_stuck_advisories(self):
     Runs every 10 minutes via Celery Beat.
     Finds advisory requests stuck in 'processing' for > 5 minutes
     and marks them failed. Clears their image_b64 at the same time.
+    Also re-queues requests that were saved but never reached the queue.
     """
     from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 
@@ -205,9 +213,6 @@ def cleanup_stuck_advisories(self):
                 )
             ).scalars().all()
 
-            if not stuck:
-                return {"stuck_found": 0}
-
             for adv in stuck:
                 adv.status    = AdvisoryStatus.failed
                 adv.image_b64 = None
@@ -216,8 +221,10 @@ def cleanup_stuck_advisories(self):
                 )
 
             db.commit()
-            logger.info(f"Cleaned up {len(stuck)} stuck advisory requests")
-            return {"stuck_found": len(stuck)}
+            if stuck:
+                logger.info(f"Cleaned up {len(stuck)} stuck advisory requests")
+
+        return {"stuck_found": len(stuck), **_recover_pending_advisories()}
 
     except Exception as exc:
         raise self.retry(exc=exc, countdown=60)
@@ -268,13 +275,79 @@ def purge_stale_image_blobs():
         raise
 
 
-def _set_pending_for_retry(advisory_request_id: str):
+def _claim_advisory(advisory_id: uuid.UUID, allow_processing: bool = False) -> bool:
+    """Atomically move a row to processing. Only one worker can succeed."""
+    from app.models.advisory import AdvisoryRequest, AdvisoryStatus
+
+    claimable = [AdvisoryStatus.pending]
+    if allow_processing:
+        claimable.append(AdvisoryStatus.processing)
+
+    with Session(sync_engine) as db:
+        result = db.execute(
+            update(AdvisoryRequest)
+            .where(
+                AdvisoryRequest.id == advisory_id,
+                AdvisoryRequest.status.in_(claimable),
+            )
+            .values(status=AdvisoryStatus.processing)
+        )
+        db.commit()
+        return result.rowcount == 1
+
+
+def _recover_pending_advisories() -> dict:
+    """Re-queue pending rows that were never picked up, and expire very old ones."""
+    from app.models.advisory import AdvisoryRequest, AdvisoryStatus
+
+    now = datetime.utcnow()
+    pending = AdvisoryRequest.status == AdvisoryStatus.pending
+
+    with Session(sync_engine) as db:
+        expired = db.execute(
+            update(AdvisoryRequest)
+            .where(pending, AdvisoryRequest.created_at < now - PENDING_EXPIRES_AFTER)
+            .values(status=AdvisoryStatus.failed, image_b64=None)
+        ).rowcount
+        db.commit()
+        if expired:
+            logger.warning(f"Expired {expired} advisories pending for over a day")
+
+        waiting = db.execute(
+            select(AdvisoryRequest.id)
+            .where(pending, AdvisoryRequest.updated_at < now - REQUEUE_AFTER)
+            .order_by(AdvisoryRequest.created_at)
+        ).scalars().all()
+
+        requeued = 0
+        for advisory_id in waiting:
+            try:
+                process_advisory_request.delay(str(advisory_id))
+            except Exception as exc:
+                logger.error(f"Queue unavailable, will try again next run: {exc}")
+                break
+            # Refresh the row so the next run does not queue it again.
+            db.execute(
+                update(AdvisoryRequest)
+                .where(AdvisoryRequest.id == advisory_id, pending)
+                .values(updated_at=now)
+            )
+            db.commit()
+            requeued += 1
+
+        if requeued:
+            logger.warning(f"Re-queued {requeued} advisories that were never picked up")
+
+    return {"requeued": requeued, "expired": expired}
+
+
+def _set_pending_for_retry(advisory_request_id: str) -> bool:
     """
     Put a row back to pending while it waits for its next attempt.
 
     cleanup_stuck_advisories fails rows that stay in 'processing' too long and
     deletes their photo. The status change also refreshes updated_at, so each
-    attempt gets its own 5 minutes.
+    attempt gets its own 5 minutes. Returns False if the row could not be updated.
     """
     from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 
@@ -284,9 +357,10 @@ def _set_pending_for_retry(advisory_request_id: str):
             if advisory and advisory.status == AdvisoryStatus.processing:
                 advisory.status = AdvisoryStatus.pending
                 db.commit()
+        return True
     except Exception as exc:
-        # Still retry: the next attempt does not depend on this update.
         logger.error(f"Could not reset advisory {advisory_request_id}: {exc}")
+        return False
 
 
 def _send_whatsapp_reply(phone: str, text: str):
