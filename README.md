@@ -1,6 +1,6 @@
 # 🌾 Agri Advisory System — Punjab, Pakistan
 
-An AI-powered agricultural advisory platform for smallholder farmers in Punjab. Farmers send WhatsApp photos of their crops and receive disease diagnoses and treatment advice in Urdu within 30 seconds. Extension workers monitor field health across the district from a React dashboard.
+An AI-powered agricultural advisory platform for smallholder farmers in Punjab. Farmers send WhatsApp photos of their crops and receive disease diagnoses and treatment advice in Urdu within 30 seconds. Extension workers follow farmers, fields and advisories across the district from a React dashboard.
 
 ---
 
@@ -34,7 +34,7 @@ The system has four independent processing tracks:
 |---|---|---|
 | **WhatsApp photo inference** | Farmer sends image → disease diagnosis → reply | < 30s |
 | **Conversational advisory** | LangChain tool-calling agent (create_agent) + Gemini | 10–30s |
-| **Scheduled batch jobs** | Satellite pulls, weather refresh, weekly reports | Nightly / Weekly |
+| **Scheduled batch jobs** | Cleanup of stuck requests and old photos, weekly reports | Every 10 min / Nightly / Weekly |
 | **REST API** | Serves the React dashboard for extension workers | < 200ms |
 
 ---
@@ -54,7 +54,7 @@ FastAPI Webhook Handler
         ┌─────────────────────────────────────┐
         │ get_farmer_profile                  │
         │ analyze_crop_photo    ← Gemini Vision│
-        │ get_weather_and_field_health         │
+        │ get_weather           ← Open-Meteo   │
         │ save_farmer_profile   ← onboarding   │
         │ save_field_location                  │
         └─────────────────────────────────────┘
@@ -66,7 +66,8 @@ FastAPI Webhook Handler
         WhatsApp reply to farmer
 
 Celery Beat (Scheduled)
-  ├── Nightly: update_field_health_snapshots (Open-Meteo weather + NDVI estimation)
+  ├── Every 10 min: cleanup_stuck_advisories
+  ├── Nightly: purge_stale_image_blobs
   └── Weekly:  generate_weekly_farmer_reports (Sunday 8am PKT)
 
 React Frontends
@@ -127,12 +128,11 @@ agri_advisory/
 │   │   └── dependencies.py        # DB session, auth, Redis
 │   ├── services/
 │   │   ├── advisory_agent.py      # Tool-calling conversational agent
-│   │   ├── satellite.py           # Open-Meteo + NDVI estimation
+│   │   ├── satellite.py           # Open-Meteo weather and forecast
 │   │   └── whatsapp.py            # WhatsApp Cloud API client
 │   ├── tasks/
 │   │   ├── celery_app.py          # Celery + Beat config
 │   │   ├── advisory_tasks.py      # Async advisory generation
-│   │   ├── satellite_tasks.py     # Nightly field health updates
 │   │   └── report_tasks.py        # Weekly farmer summaries
 │   ├── models/                    # SQLAlchemy ORM models
 │   └── schemas/                   # Pydantic request/response schemas
@@ -336,9 +336,9 @@ All routes are prefixed with `/api/v1`. Interactive docs: `http://localhost:8000
 | `POST` | `/fields/` | Portal | Register a field |
 | `GET` | `/fields/farmer/{phone}` | Extension Worker | List fields for a farmer |
 | `GET` | `/dashboard/stats` | Extension Worker | Summary stat cards |
-| `GET` | `/dashboard/farmers` | Extension Worker | All farmers with health |
+| `GET` | `/dashboard/farmers` | Extension Worker | All farmers (health is always `unknown`) |
 | `GET` | `/dashboard/farmers/{phone}` | Extension Worker | Farmer detail + advisories |
-| `GET` | `/dashboard/field-health` | Extension Worker | Map data for all fields |
+| `GET` | `/dashboard/field-health` | Extension Worker | Map data for all fields (health is always `unknown`) |
 | `GET` | `/dashboard/advisories/recent` | Extension Worker | Recent advisory feed |
 | `POST` | `/advisory/` | Portal | Submit a text question |
 | `GET` | `/advisory/status/{id}` | Portal | Poll a question's result |
@@ -397,7 +397,7 @@ Agent reads the turn and decides which tools to call
        ├── get_farmer_profile            → is this a new farmer?
        ├── save_farmer_profile           → conversational onboarding
        ├── analyze_crop_photo            → Gemini Vision JSON diagnosis
-       ├── get_weather_and_field_health  → Open-Meteo + NDVI estimate
+       ├── get_weather                   → Open-Meteo weather + 3-day forecast
        └── save_field_location           → WhatsApp live location
        │
        ▼
@@ -406,7 +406,9 @@ Gemini writes the bilingual Urdu/English reply
 
 There is no fixed node-by-node graph and no separate onboarding questionnaire. The agent reasons about each message, asks only the questions it still needs, and calls tools to read or write farmer state. Conversation history is stored in Redis per phone number so multi-turn chats work across Celery workers.
 
-The advisory prompt injects structured farmer context (crop type, field size, soil, NDVI score, current weather) so responses are specific enough to act on — product names, dosages, timings — not generic advice.
+The advisory prompt injects structured farmer context (crop type, field size, soil, irrigation) so responses fit the farmer. The agent names the problem and the general treatment type, with basic safety advice. It is told not to give products or doses, and to refer those questions to the product label or an extension worker.
+
+Field health is not measured. The API keeps its NDVI fields for the frontends, but they are always `null`.
 
 ---
 
@@ -418,7 +420,7 @@ The project follows a phased approach:
 |---|---|---|
 | **Phase 1** | End-to-end: WhatsApp → Celery → inference → reply | ✅ Complete |
 | **Phase 2** | LangChain `create_agent` advisory agent, RAG knowledge base, React dashboard | ✅ Complete |
-| **Phase 3** | Satellite NDVI pipeline, Celery Beat, weather integration | ✅ Complete |
+| **Phase 3** | Celery Beat, weather integration | ✅ Complete |
 | **Phase 4** | Sentry, Prometheus metrics, structured logging, HTTPS, rate limiting | 🔜 Ongoing |
 
 ---

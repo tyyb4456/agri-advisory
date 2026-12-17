@@ -120,7 +120,7 @@ def build_farmer_report(db: Session, farmer) -> str | None:
     lines = []
 
     # ── Urdu greeting ─────────────────────────────────────────
-    lines.append(f"السلام علیکم *{farmer.name}* صاحب!")
+    lines.append(f"السلام علیکم *{farmer.name}*!")
     lines.append(
         f"آپ کی ہفتہ وار رپورٹ — "
         f"{datetime.utcnow().strftime('%d %B %Y')}"
@@ -128,8 +128,8 @@ def build_farmer_report(db: Session, farmer) -> str | None:
     lines.append("")
 
     # ── Fields section ────────────────────────────────────────
-    # The stored ndvi_score is a guess from weather, not a measurement, so it
-    # must not be presented to farmers as the health of their crop.
+    # Any ndvi_score still in the database is an old guess from weather, not a
+    # measurement, so it must not be shown to farmers.
     if fields:
         lines.append("🌾 *آپ کے کھیت (Your Fields):*")
         for field in fields:

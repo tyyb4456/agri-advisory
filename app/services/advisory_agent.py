@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.farmer import Farmer
 from app.models.field import Field
-from app.services.satellite import estimate_ndvi, get_weather_for_field
+from app.services.satellite import get_weather_for_field
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -86,7 +86,9 @@ def _is_dead_link(exc: Exception) -> bool:
 # ── Conversation memory ───────────────────────────────────────
 
 def _history_key(phone: str) -> str:
-    return f"whatsapp:history:{phone}"
+    # v2: older chats contain doses and invented health scores. They are never
+    # loaded, and Redis deletes them after HISTORY_TTL.
+    return f"whatsapp:history:v2:{phone}"
 
 
 def load_history(phone: str) -> list:
@@ -207,7 +209,6 @@ def _load_profile(phone: str) -> Optional[dict]:
             "irrigation_method": field.irrigation_method if field else None,
             "latitude": field.latitude if field else None,
             "longitude": field.longitude if field else None,
-            "ndvi_score": field.ndvi_score if field else None,
         }
 
 
@@ -283,13 +284,14 @@ Respond ONLY with a valid JSON object in this exact format (no markdown, no extr
 {{
   "has_disease": true/false,
   "disease_name": "name or null if healthy",
-  "confidence": 0.0-1.0,
+  "confidence": "low/medium/high",
   "severity": "none/mild/moderate/severe",
   "symptoms_observed": ["list", "of", "visible", "symptoms"],
-  "affected_area_pct": 0-100,
   "description": "1-2 sentence description of what you see",
-  "recommended_action": "immediate action in one sentence"
+  "recommended_action": "one general first step, such as removing infected leaves"
 }}
+
+Do not name products or active ingredients, and do not give doses, mixing rates or spray intervals, anywhere in the JSON.
 
 If the image is not a crop/plant, set has_disease to false and explain in description."""
 
@@ -369,8 +371,8 @@ def _build_tools(
             )
 
     @tool
-    def get_weather_and_field_health() -> str:
-        """Get current weather, 3-day forecast, and NDVI/crop-health estimate for the farmer's field."""
+    def get_weather() -> str:
+        """Get the current weather and 3-day forecast for the farmer's field."""
         profile = _load_profile(phone)
         if not profile:
             return "No farmer profile is saved yet."
@@ -384,31 +386,8 @@ def _build_tools(
         if not weather:
             return "Weather data is unavailable right now."
 
-        crop_type = profile.get("crop_type") or "other"
-        ndvi = estimate_ndvi(crop_type, weather, profile.get("ndvi_score"))
-
-        try:
-            with Session(sync_engine) as db:
-                field = db.execute(
-                    select(Field)
-                    .where(Field.farmer_phone == phone, Field.is_active == True)
-                    .order_by(Field.created_at.desc())
-                ).scalars().first()
-                if field:
-                    field.ndvi_score = ndvi
-                    db.commit()
-        except Exception as exc:
-            logger.warning(f"Could not persist NDVI for {phone}: {exc}")
-
         return json.dumps(
-            {
-                "weather": weather,
-                "crop_type": crop_type,
-                "ndvi_estimate": ndvi,
-                "ndvi_band": (
-                    "good" if ndvi >= 0.6 else "moderate" if ndvi >= 0.4 else "poor"
-                ),
-            },
+            {"weather": weather, "crop_type": profile.get("crop_type") or "other"},
             ensure_ascii=False,
         )
 
@@ -564,7 +543,7 @@ def _build_tools(
     return [
         get_farmer_profile,
         analyze_crop_photo,
-        get_weather_and_field_health,
+        get_weather,
         save_farmer_profile,
         save_field_location,
     ]
@@ -607,8 +586,9 @@ CURRENT FARMER
 HOW TO WORK
 1. Decide what this message needs, then use your tools instead of guessing.
 2. If the farmer sends a photo, you MUST call analyze_crop_photo before giving advice.
-3. If weather, rainfall, or field health matters, call get_weather_and_field_health.
+3. If weather or rainfall matters, call get_weather.
 4. Never invent profile details. Use the CURRENT FARMER block or call get_farmer_profile.
+5. You have no satellite or field health measurement. Never state a health score, an NDVI value or a percentage of crop health or damage. If asked, say so and invite a crop photo.
 
 ONBOARDING (only when NOT REGISTERED)
 - Collect details conversationally, one or two questions per reply. Never send a form or numbered questionnaire.
@@ -620,10 +600,18 @@ ONBOARDING (only when NOT REGISTERED)
 
 ADVISORY STYLE
 - Reply in Urdu first, then English, unless the farmer clearly prefers English.
-- Be specific and actionable. Use product names and dosages available in Pakistan when relevant.
+- Be specific and actionable about the problem and what to do in the field, within the treatment rules below.
 - Keep WhatsApp replies compact (under about 1200 characters) and easy to scan.
-- For disease advice use: Diagnosis / Immediate action / Treatment / Prevention / Urgency.
-- Never mention tool names, JSON, or internal steps."""
+- For disease advice use: Diagnosis / Immediate action / Treatment type / Safety / Prevention / Urgency.
+- Never mention tool names, JSON, or internal steps.
+
+TREATMENT RULES (these apply even if the farmer insists)
+- Name the problem and the general treatment type only, for example "a fungicide for rust". Do not give brand names or active ingredients.
+- Never give a dose, mixing rate, amount per acre, spray interval or number of waiting days. This covers pesticides, herbicides, fertiliser and home-made mixtures: anything the farmer mixes, sprays or spreads.
+- Do not confirm or correct a dose the farmer mentions, and do not repeat one from earlier in this chat.
+- For any dose question, say you cannot give doses and refer the farmer to the product label or an agricultural extension worker.
+- If a chemical may be used, add short safety advice: wear gloves and a mask, do not spray in wind, keep children and animals away, wash afterwards, and follow the label's waiting period before harvest.
+- If the photo diagnosis confidence is low or the disease is severe, say so and suggest a clearer photo or an extension worker before any chemical treatment."""
 
 
 # ── Public entrypoint ─────────────────────────────────────────

@@ -10,7 +10,6 @@ celery_app = Celery(
     backend=settings.REDIS_URL.replace("/0", "/2"),
     include=[
         "app.tasks.advisory_tasks",
-        "app.tasks.satellite_tasks",
         "app.tasks.report_tasks",
     ]
 )
@@ -22,22 +21,18 @@ celery_app.conf.update(
     timezone="Asia/Karachi",
     enable_utc=True,
 
+    # Tasks without a route go here. Workers must read it (-Q in docker-compose.yml).
+    task_default_queue="default",
     task_routes={
         "app.tasks.advisory_tasks.process_advisory_request":    {"queue": "advisory"},
         "app.tasks.advisory_tasks.process_whatsapp_message":    {"queue": "advisory"},
         "app.tasks.advisory_tasks.cleanup_stuck_advisories":    {"queue": "default"},
         "app.tasks.advisory_tasks.purge_stale_image_blobs":     {"queue": "default"},
-        "app.tasks.satellite_tasks.update_field_health_snapshots": {"queue": "default"},
-        "app.tasks.satellite_tasks.update_field_health":           {"queue": "default"},
         "app.tasks.report_tasks.generate_weekly_farmer_reports":   {"queue": "default"},
         "app.tasks.report_tasks.send_farmer_report":               {"queue": "default"},
     },
 
     beat_schedule={
-        "nightly-field-health-update": {
-            "task": "app.tasks.satellite_tasks.update_field_health_snapshots",
-            "schedule": crontab(hour=1, minute=0),
-        },
         "weekly-farmer-reports": {
             "task": "app.tasks.report_tasks.generate_weekly_farmer_reports",
             "schedule": crontab(hour=8, minute=0, day_of_week=0),

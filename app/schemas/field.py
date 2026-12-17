@@ -33,9 +33,15 @@ class FieldResponse(BaseModel):
     longitude: Optional[float]
     soil_type: Optional[str]
     irrigation_method: Optional[str]
-    ndvi_score: Optional[float]
-    ndvi_updated_at: Optional[datetime]
+    ndvi_score: Optional[float] = None
+    ndvi_updated_at: Optional[datetime] = None
     is_active: bool
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+    @field_validator("ndvi_score", "ndvi_updated_at", mode="before")
+    @classmethod
+    def never_return_old_scores(cls, v):
+        """Stored scores were guesses. The names stay for the frontends."""
+        return None

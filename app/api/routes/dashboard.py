@@ -27,8 +27,16 @@ from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 
 router = APIRouter()
 
-STATS_CACHE_KEY = "dashboard:stats"
+STATS_CACHE_KEY = "dashboard:stats:v2"  # v2: older entries hold invented scores
 STATS_CACHE_TTL = 60  # seconds — stats refresh at most once per minute
+
+# Field health is not measured, and the scores still in the database were guesses
+# from weather. They are never returned; the names stay for the frontends.
+NO_FIELD_HEALTH = {
+    "ndvi_score":      None,
+    "health_status":   "unknown",
+    "ndvi_updated_at": None,
+}
 
 
 # ── 1. Summary stats — Redis-cached ──────────────────────────
@@ -52,17 +60,6 @@ async def get_dashboard_stats(
             func.count(Field.id).filter(
                 Field.is_active == True, Farmer.is_active == True
             ).label("total_fields"),
-            func.count(Field.id).filter(
-                Field.is_active == True,
-                Farmer.is_active == True,
-                Field.ndvi_score < 0.4,
-                Field.ndvi_score.isnot(None),
-            ).label("fields_poor_health"),
-            func.avg(Field.ndvi_score).filter(
-                Field.is_active == True,
-                Farmer.is_active == True,
-                Field.ndvi_score.isnot(None),
-            ).label("avg_ndvi"),
         )
         .select_from(Farmer)
         .outerjoin(Field, Field.farmer_phone == Farmer.phone_number)
@@ -83,8 +80,8 @@ async def get_dashboard_stats(
         "total_farmers":        row.total_farmers or 0,
         "total_fields":         row.total_fields or 0,
         "advisories_this_week": advisory_count or 0,
-        "fields_poor_health":   row.fields_poor_health or 0,
-        "avg_ndvi":             round(row.avg_ndvi, 3) if row.avg_ndvi else None,
+        "fields_poor_health":   None,  # unknown, which is not the same as 0
+        "avg_ndvi":             None,
     }
 
     await redis.setex(STATS_CACHE_KEY, STATS_CACHE_TTL, json.dumps(result))
@@ -109,10 +106,6 @@ async def get_farmers_overview(
             Farmer.preferred_language,
             Farmer.created_at,
             func.count(Field.id).filter(Field.is_active == True).label("total_fields"),
-            func.avg(Field.ndvi_score).filter(
-                Field.is_active == True,
-                Field.ndvi_score.isnot(None),
-            ).label("avg_ndvi"),
         )
         .outerjoin(Field, Field.farmer_phone == Farmer.phone_number)
         .where(Farmer.is_active == True)
@@ -151,8 +144,8 @@ async def get_farmers_overview(
             "village":              f.village,
             "preferred_language":   f.preferred_language,
             "total_fields":         f.total_fields or 0,
-            "avg_ndvi":             round(f.avg_ndvi, 3) if f.avg_ndvi else None,
-            "health_status":        _ndvi_to_status(f.avg_ndvi),
+            "avg_ndvi":             None,
+            "health_status":        "unknown",
             "advisories_this_week": advisory_counts.get(f.phone_number, 0),
             "joined":               f.created_at.isoformat(),
         }
@@ -178,7 +171,7 @@ async def get_farmer_detail(
         select(
             Field.id, Field.name, Field.crop_type, Field.area_ha,
             Field.latitude, Field.longitude, Field.soil_type,
-            Field.irrigation_method, Field.ndvi_score, Field.ndvi_updated_at,
+            Field.irrigation_method,
         )
         .where(Field.farmer_phone == phone_number, Field.is_active == True)
         .order_by(Field.created_at.desc())
@@ -222,9 +215,7 @@ async def get_farmer_detail(
                 "longitude":         f.longitude,
                 "soil_type":         f.soil_type,
                 "irrigation_method": f.irrigation_method,
-                "ndvi_score":        f.ndvi_score,
-                "health_status":     _ndvi_to_status(f.ndvi_score),
-                "ndvi_updated_at":   f.ndvi_updated_at.isoformat() if f.ndvi_updated_at else None,
+                **NO_FIELD_HEALTH,
             }
             for f in fields
         ],
@@ -242,7 +233,7 @@ async def get_farmer_detail(
     }
 
 
-# ── 4. Field health map ───────────────────────────────────────
+# ── 4. Field map ──────────────────────────────────────────────
 @router.get("/field-health")
 async def get_field_health_map(
     db: AsyncSession = Depends(get_db),
@@ -251,7 +242,7 @@ async def get_field_health_map(
     result = await db.execute(
         select(
             Field.id, Field.name, Field.farmer_phone, Field.crop_type,
-            Field.latitude, Field.longitude, Field.ndvi_score, Field.ndvi_updated_at,
+            Field.latitude, Field.longitude,
         )
         .join(Farmer, Field.farmer_phone == Farmer.phone_number)
         .where(
@@ -260,7 +251,7 @@ async def get_field_health_map(
             Field.longitude.isnot(None),
             Farmer.is_active == True,
         )
-        .order_by(Field.ndvi_score.asc().nulls_last())
+        .order_by(Field.created_at.desc())
     )
     fields = result.all()
 
@@ -272,9 +263,7 @@ async def get_field_health_map(
             "crop_type":       f.crop_type,
             "latitude":        f.latitude,
             "longitude":       f.longitude,
-            "ndvi_score":      f.ndvi_score,
-            "health_status":   _ndvi_to_status(f.ndvi_score),
-            "ndvi_updated_at": f.ndvi_updated_at.isoformat() if f.ndvi_updated_at else None,
+            **NO_FIELD_HEALTH,
         }
         for f in fields
     ]
@@ -316,11 +305,3 @@ async def get_recent_advisories(
         }
         for a in advisories
     ]
-
-
-# ── Helper ────────────────────────────────────────────────────
-def _ndvi_to_status(ndvi: float | None) -> str:
-    if ndvi is None: return "unknown"
-    if ndvi >= 0.6:  return "good"
-    if ndvi >= 0.4:  return "moderate"
-    return "poor"
