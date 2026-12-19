@@ -1,14 +1,17 @@
-# app/api/v1/webhooks.py
+# app/api/routes/webhooks.py
 """
-WhatsApp webhook — single entry point for all farmer messages.
+WhatsApp webhook: the single entry point for all farmer messages.
 
-Every message is handled by the same conversational agent. The agent decides
-whether the farmer needs onboarding or an advisory, and calls tools to read or
-write the profile, inspect crop photos, and fetch weather/field health.
+Every message in a webhook is saved as its own row in whatsapp_messages, for
+registered and unregistered farmers alike, and a worker is woken for each
+farmer. The worker answers one farmer's messages one at a time, in the order
+they were written, through the conversational agent. The agent handles
+onboarding and advice, reads or writes the profile, inspects crop photos and
+fetches the weather.
 
-Routing here is only about storage:
-  - unregistered farmer → run an agent turn without creating an AdvisoryRequest
-  - registered farmer   → persist an AdvisoryRequest, then run an agent turn
+Unsupported types such as voice notes get a short notice. Reactions and system
+messages are recorded without a reply. Delivery receipts never get a reply;
+a failed delivery of one of our replies is logged and recorded.
 """
 
 import hashlib
@@ -16,27 +19,18 @@ import hmac
 import json
 import logging
 from fastapi import APIRouter, Request, Depends, HTTPException, Query
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
 
-from app.core.dependencies import get_db, get_redis
+from app.core.dependencies import get_db
 from app.core.config import settings
-from app.models.advisory import AdvisoryRequest, AdvisoryStatus
-from app.models.farmer import Farmer
-from app.services.whatsapp import extract_message_from_payload
-from app.tasks.advisory_tasks import (
-    process_advisory_request,
-    process_whatsapp_message,
-)
+from app.models.whatsapp_message import MessageStatus, WhatsAppMessage
+from app.services.whatsapp import extract_failed_deliveries, extract_messages
+from app.tasks.advisory_tasks import process_farmer_messages
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
-
-# How long a message ID is remembered. The key starts with the short TTL and is
-# extended once the message is queued, so a crash in between cannot block
-# WhatsApp's redelivery for a whole day.
-DEDUPE_PENDING_TTL = 60
-DEDUPE_TTL = 86400
 
 
 # ── WhatsApp webhook verification (GET) ───────────────────────
@@ -75,7 +69,6 @@ def _has_valid_signature(body: bytes, header: str | None) -> bool:
 async def receive_whatsapp(
     request: Request,
     db: AsyncSession = Depends(get_db),
-    redis=Depends(get_redis),
 ):
     # ── 1. Check it came from Meta, then parse ────────────────
     body = await request.body()
@@ -86,110 +79,97 @@ async def receive_whatsapp(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid JSON") from exc
 
-    message = extract_message_from_payload(payload)
+    # ── 2. Delivery failures of our own replies ───────────────
+    await _record_failed_deliveries(payload, db)
 
-    # Delivery receipts, read receipts, status callbacks — always 200
-    if not message:
-        return {"status": "ok"}
-
-    # ── 2. Idempotency ────────────────────────────────────────
-    # Redis guard covers messages that never create an AdvisoryRequest
-    # (unregistered farmers). The DB check still protects advisories.
-    dedupe_key = f"whatsapp:processed:{message['message_id']}"
-    if not await redis.set(dedupe_key, "1", nx=True, ex=DEDUPE_PENDING_TTL):
-        return {"status": "ok", "note": "already processed"}
-
-    try:
-        result = await _queue_message(message, db)
-    except Exception as exc:
-        # Forget the message and return an error so WhatsApp sends it again.
-        logger.exception(f"Could not queue message {message['message_id']}")
+    # ── 3. Save every message, each on its own ────────────────
+    # A failure loses nothing: saved messages are skipped as duplicates when
+    # Meta resends the payload after our 503, and the failed one is saved then.
+    problems = 0
+    to_wake: list[str] = []
+    for message in extract_messages(payload):
         try:
-            await redis.delete(dedupe_key)
-        except Exception as redis_exc:
-            logger.error(f"Could not release {dedupe_key}: {redis_exc}")
-        raise HTTPException(status_code=503, detail="Could not queue message") from exc
+            if await _store_message(message, db) and message["from_number"] not in to_wake:
+                to_wake.append(message["from_number"])
+        except Exception:
+            problems += 1
+            logger.exception(f"Could not save WhatsApp message {message['message_id']}")
+            try:
+                await db.rollback()
+            except Exception:
+                logger.exception("Rollback failed")
 
+    # ── 4. Wake one worker per farmer ─────────────────────────
+    for phone in to_wake:
+        try:
+            process_farmer_messages.delay(phone)
+        except Exception as exc:
+            problems += 1
+            logger.error(f"Could not queue messages from {phone}: {exc}")
+
+    if problems:
+        # Meta sends the whole payload again; nothing is answered twice.
+        raise HTTPException(status_code=503, detail="Could not queue every message")
+    return {"status": "ok"}
+
+
+async def _store_message(message: dict, db: AsyncSession) -> bool:
+    """
+    Save one message. Returns True if it still needs a worker.
+
+    A message seen before is not saved again; if it is still waiting, the
+    caller wakes the worker again, because the last attempt may have failed
+    to queue.
+    """
+    ignored = message["kind"] == "ignored"
+    row = WhatsAppMessage(
+        message_id=message["message_id"],
+        phone=message["from_number"],
+        kind=message["kind"],
+        text=message.get("text"),
+        image_url=message.get("image_url"),
+        latitude=message.get("latitude"),
+        longitude=message.get("longitude"),
+        sent_at=message["sent_at"],
+        status=MessageStatus.ignored if ignored else MessageStatus.queued,
+    )
+    db.add(row)
     try:
-        await redis.expire(dedupe_key, DEDUPE_TTL)
-    except Exception as exc:
-        # Already queued, so do not report an error and trigger a resend.
-        logger.warning(f"Could not extend {dedupe_key}: {exc}")
-    return result
+        await db.commit()
+        return not ignored
+    except IntegrityError:
+        await db.rollback()
+
+    status = await db.scalar(
+        select(WhatsAppMessage.status).where(
+            WhatsAppMessage.message_id == message["message_id"]
+        )
+    )
+    if status is None:
+        raise RuntimeError(f"Message {message['message_id']} could not be saved")
+    return status in (MessageStatus.queued, MessageStatus.processing)
 
 
-async def _queue_message(message: dict, db: AsyncSession) -> dict:
-    """Store the message if the farmer is registered, then queue an agent turn."""
-    message_id   = message["message_id"]
-    farmer_phone = message["from_number"]
-    text         = message.get("text") or ""
-    image_url    = message.get("image_url")
-    latitude     = message.get("latitude")
-    longitude    = message.get("longitude")
-    msg_type     = message.get("type", "text")   # "text" | "image" | "location"
-
-    existing = (
-        await db.execute(
-            select(AdvisoryRequest.id, AdvisoryRequest.status).where(
-                AdvisoryRequest.message_id == message_id
+async def _record_failed_deliveries(payload, db: AsyncSession):
+    """Log failed deliveries and mark the message we were answering as failed."""
+    for failure in extract_failed_deliveries(payload):
+        logger.warning(
+            f"WhatsApp could not deliver message {failure['message_id']} "
+            f"to {failure['recipient']}: {failure['error']}"
+        )
+        if not failure["message_id"]:
+            continue
+        try:
+            await db.execute(
+                update(WhatsAppMessage)
+                .where(WhatsAppMessage.reply_wamid == failure["message_id"])
+                .values(
+                    status=MessageStatus.failed,
+                    error=f"delivery failed: {failure['error']}",
+                )
             )
-        )
-    ).one_or_none()
-    if existing:
-        if existing.status != AdvisoryStatus.pending:
-            return {"status": "ok", "note": "already processed"}
-        # Saved earlier, but queueing failed. A duplicate job is harmless
-        # because the task lets only one worker claim the row.
-        process_advisory_request.delay(
-            str(existing.id), latitude=latitude, longitude=longitude
-        )
-        return {"status": "ok", "flow": "advisory", "advisory_id": str(existing.id)}
-
-    # ── 3. One agent handles onboarding and advice ────────────
-    registered = await db.scalar(
-        select(Farmer.id).where(
-            Farmer.phone_number == farmer_phone,
-            Farmer.is_active == True,
-        )
-    )
-
-    if not registered:
-        process_whatsapp_message.delay(
-            phone=farmer_phone,
-            text=text,
-            image_url=image_url,
-            latitude=latitude,
-            longitude=longitude,
-        )
-        return {"status": "ok", "flow": "chat"}
-
-    # Location messages from registered farmers are passed to the agent so it
-    # can save the field location and acknowledge it.
-    if msg_type == "location":
-        query_text = f"[Farmer shared live location: {latitude}, {longitude}]"
-    else:
-        query_text = text or None
-
-    advisory = AdvisoryRequest(
-        farmer_phone=farmer_phone,
-        message_id=message_id,
-        query_text=query_text,
-        image_url=image_url,
-        channel="whatsapp",
-        status=AdvisoryStatus.pending,
-    )
-    db.add(advisory)
-    await db.commit()
-    await db.refresh(advisory)
-
-    process_advisory_request.delay(
-        str(advisory.id),
-        latitude=latitude,
-        longitude=longitude,
-    )
-
-    return {
-        "status":      "ok",
-        "flow":        "advisory",
-        "advisory_id": str(advisory.id),
-    }
+            await db.commit()
+        except Exception:
+            # Only bookkeeping: never make Meta resend the payload for it.
+            logger.exception("Could not record a failed delivery")
+            await db.rollback()

@@ -9,18 +9,14 @@ import sys
 from getpass import getpass
 
 from pydantic import ValidationError
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
+from app.core import sync_db
 from app.core.security import hash_password
 from app.models import User
 from app.models.user import UserRole
 from app.schemas.user import UserCreate
-
-sync_engine = create_engine(
-    settings.DATABASE_URL.replace("postgresql+asyncpg", "postgresql+psycopg2")
-)
 
 
 def main() -> int:
@@ -37,7 +33,7 @@ def main() -> int:
             print(error["msg"])
         return 1
 
-    with Session(sync_engine) as db:
+    with Session(sync_db.engine) as db:
         user = db.scalar(select(User).where(User.email == data.email))
         if user:
             answer = input(

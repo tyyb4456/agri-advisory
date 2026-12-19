@@ -183,7 +183,7 @@ def add_admin(engine, monkeypatch):
     """Run the command with scripted answers. Returns its exit code."""
     from app import add_admin as command
 
-    monkeypatch.setattr(command, "sync_engine", engine)
+    # The engine fixture has already pointed the shared sync engine at SQLite.
 
     def _run(*answers, passwords=(GOOD_PASSWORD, GOOD_PASSWORD)):
         typed, hidden = list(answers), list(passwords)

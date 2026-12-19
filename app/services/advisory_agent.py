@@ -26,9 +26,10 @@ from langchain.chat_models import init_chat_model
 from langchain_core.exceptions import ModelError, ModelInvalidRequestError
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core import sync_db
 from app.core.config import settings
 from app.models.farmer import Farmer
 from app.models.field import Field
@@ -43,10 +44,6 @@ MODEL_SPEC = "google_genai:gemini-4-hydrogen"
 # Keep these small: the whole turn must fit in Celery's 60s soft time limit, and
 # the task retries anyway. For Gemini, max_retries counts total attempts.
 llm = init_chat_model(MODEL_SPEC, timeout=30, max_retries=2)
-
-sync_engine = create_engine(
-    settings.DATABASE_URL.replace("postgresql+asyncpg", "postgresql+psycopg2")
-)
 
 redis_client = redis_lib.Redis.from_url(settings.REDIS_URL, decode_responses=True)
 
@@ -181,7 +178,7 @@ def _content_to_text(content) -> str:
 
 def _load_profile(phone: str) -> Optional[dict]:
     """Return the farmer + active field as a plain dict, or None."""
-    with Session(sync_engine) as db:
+    with Session(sync_db.engine) as db:
         farmer = db.execute(
             select(Farmer).where(
                 Farmer.phone_number == phone,
@@ -416,7 +413,7 @@ def _build_tools(
         lng = longitude if longitude is not None else ctx_longitude
 
         try:
-            with Session(sync_engine) as db:
+            with Session(sync_db.engine) as db:
                 farmer = db.execute(
                     select(Farmer).where(Farmer.phone_number == phone)
                 ).scalar_one_or_none()
@@ -501,7 +498,7 @@ def _build_tools(
             return "No location values were provided."
 
         try:
-            with Session(sync_engine) as db:
+            with Session(sync_db.engine) as db:
                 farmer = db.execute(
                     select(Farmer).where(
                         Farmer.phone_number == phone,

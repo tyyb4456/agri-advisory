@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import NullPool
 
-from fakes import FakeAsyncRedis
+from fakes import FakeAsyncRedis, FakeRedis
 
 
 @compiles(JSONB, "sqlite")
@@ -36,16 +36,14 @@ def _jsonb_as_json(_type, _compiler, **_kw):
 @pytest.fixture
 def engine(monkeypatch, tmp_path):
     """A fresh SQLite database, used by the tasks, the agent and the API."""
+    from app.core import sync_db
     from app.models import Base
-    from app.services import advisory_agent
-    from app.tasks import advisory_tasks, report_tasks
 
     test_engine = create_engine(
         f"sqlite:///{(tmp_path / 'test.db').as_posix()}", poolclass=NullPool
     )
     Base.metadata.create_all(test_engine)
-    for module in (advisory_agent, advisory_tasks, report_tasks):
-        monkeypatch.setattr(module, "sync_engine", test_engine)
+    monkeypatch.setattr(sync_db, "engine", test_engine)
     yield test_engine
     test_engine.dispose()
 
@@ -53,6 +51,16 @@ def engine(monkeypatch, tmp_path):
 @pytest.fixture
 def redis():
     return FakeAsyncRedis()
+
+
+@pytest.fixture(autouse=True)
+def worker_redis(monkeypatch):
+    """The workers' Redis, used for the farmer lock. Never the real one."""
+    from app.tasks import advisory_tasks
+
+    fake = FakeRedis()
+    monkeypatch.setattr(advisory_tasks, "redis_client", fake)
+    return fake
 
 
 @pytest.fixture
@@ -84,13 +92,15 @@ def portal_on(monkeypatch):
 
 @pytest.fixture
 def sent(monkeypatch):
-    """Captures outgoing WhatsApp messages as (phone, text)."""
+    """Captures outgoing WhatsApp messages as (phone, text). WhatsApp accepts all."""
+    from app.services.whatsapp import SendResult
     from app.tasks import advisory_tasks
 
     messages = []
-    monkeypatch.setattr(
-        advisory_tasks,
-        "_send_whatsapp_reply",
-        lambda phone, text: messages.append((phone, text)),
-    )
+
+    def fake_send(phone, text):
+        messages.append((phone, text))
+        return SendResult(ok=True, message_id=f"wamid.out{len(messages)}")
+
+    monkeypatch.setattr(advisory_tasks, "send_whatsapp_sync", fake_send)
     return messages

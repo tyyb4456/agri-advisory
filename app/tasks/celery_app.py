@@ -25,7 +25,7 @@ celery_app.conf.update(
     task_default_queue="default",
     task_routes={
         "app.tasks.advisory_tasks.process_advisory_request":    {"queue": "advisory"},
-        "app.tasks.advisory_tasks.process_whatsapp_message":    {"queue": "advisory"},
+        "app.tasks.advisory_tasks.process_farmer_messages":     {"queue": "advisory"},
         "app.tasks.advisory_tasks.cleanup_stuck_advisories":    {"queue": "default"},
         "app.tasks.advisory_tasks.purge_stale_image_blobs":     {"queue": "default"},
         "app.tasks.report_tasks.generate_weekly_farmer_reports":   {"queue": "default"},

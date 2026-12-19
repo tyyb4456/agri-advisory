@@ -5,16 +5,14 @@ import uuid
 from datetime import datetime, timedelta
 
 import redis as redis_lib
-from sqlalchemy import create_engine, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
-from app.tasks.celery_app import celery_app
+from app.core import sync_db
 from app.core.config import settings
+from app.services.whatsapp import send_whatsapp_sync
+from app.tasks.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
-
-sync_engine = create_engine(
-    settings.DATABASE_URL.replace("postgresql+asyncpg", "postgresql+psycopg2")
-)
 
 
 redis_client = redis_lib.Redis.from_url(settings.REDIS_URL, decode_responses=True)
@@ -32,7 +30,7 @@ def generate_weekly_farmer_reports(self):
     try:
         from app.models.farmer import Farmer
 
-        with Session(sync_engine) as db:
+        with Session(sync_db.engine) as db:
             farmer_ids = db.execute(
                 select(Farmer.id).where(Farmer.is_active == True)
             ).scalars().all()
@@ -51,6 +49,10 @@ def generate_weekly_farmer_reports(self):
         raise self.retry(exc=exc, countdown=60 * 5)
 
 
+class TemporarySendError(RuntimeError):
+    """WhatsApp did not take the report this time; worth trying again."""
+
+
 @celery_app.task(bind=True, max_retries=3)
 def send_farmer_report(self, farmer_id: str, week: str):
     """Build and send one farmer's report, at most once per week."""
@@ -63,7 +65,7 @@ def send_farmer_report(self, farmer_id: str, week: str):
         if not claimed:
             return {"status": "already_sent"}
 
-        with Session(sync_engine) as db:
+        with Session(sync_db.engine) as db:
             farmer = db.get(Farmer, uuid.UUID(farmer_id))
             if farmer is None or not farmer.is_active:
                 return {"status": "skipped"}
@@ -74,8 +76,16 @@ def send_farmer_report(self, farmer_id: str, week: str):
         if report is None:
             return {"status": "skipped"}
 
-        _send_whatsapp(phone, report)
-        return {"status": "sent"}
+        result = send_whatsapp_sync(phone, report)
+        if result.ok:
+            logger.info(f"Weekly report sent to {phone}, WhatsApp id {result.message_id}")
+            return {"status": "sent"}
+        if result.temporary:
+            raise TemporarySendError(result.error)
+        # Most reports outside the 24-hour window end here until Phase 8 adds an
+        # approved template. Retrying would fail the same way.
+        logger.warning(f"Weekly report NOT sent to {phone}: {result.error}")
+        return {"status": "not_sent", "error": result.error}
 
     except Exception as exc:
         logger.error(f"Weekly report failed for farmer {farmer_id}: {exc}")
@@ -178,14 +188,3 @@ def build_farmer_report(db: Session, farmer) -> str | None:
         report = report[:3997] + "..."
 
     return report
-
-
-def _send_whatsapp(phone: str, text: str):
-    """Sync wrapper around the async WhatsApp sender for Celery tasks."""
-    import asyncio
-    from app.services.whatsapp import send_whatsapp_message
-    try:
-        asyncio.run(send_whatsapp_message(phone, text))
-        logger.info(f"Weekly report sent to {phone}")
-    except Exception as e:
-        logger.error(f"Failed to send weekly report to {phone}: {e}")

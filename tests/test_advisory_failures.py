@@ -1,4 +1,8 @@
-"""M1: an LLM failure must be retried and reported, never saved as an answer."""
+"""M1: an LLM failure must be retried and reported, never saved as an answer.
+
+process_advisory_request now handles web advisories only. The same rules for
+WhatsApp messages, including the apology, are in test_message_flow.py.
+"""
 
 import uuid
 from datetime import datetime, timedelta
@@ -83,7 +87,7 @@ def make_advisory(engine):
             "query_text": "What is wrong with my wheat?",
             "image_b64": PHOTO,
             "image_media_type": "image/jpeg",
-            "channel": "whatsapp",
+            "channel": "web",
             "status": AdvisoryStatus.pending,
             **overrides,
         }
@@ -130,7 +134,7 @@ def run(advisory_id):
 
 # ── Advisory task ─────────────────────────────────────────────
 
-def test_success_is_saved_and_sent(use_llm, make_advisory, load, sent, history, retries):
+def test_success_is_saved(use_llm, make_advisory, load, sent, history, retries):
     use_llm(AIMessage(content="Looks healthy."))
     advisory_id = make_advisory()
 
@@ -140,7 +144,7 @@ def test_success_is_saved_and_sent(use_llm, make_advisory, load, sent, history, 
     assert row.status == AdvisoryStatus.completed
     assert row.response_text == "Looks healthy."
     assert row.image_b64 is None
-    assert sent == [(PHONE, "Looks healthy.")]
+    assert sent == []  # the web page polls for the answer
     assert len(history) == 1
     assert retries == []
 
@@ -158,11 +162,11 @@ def test_temporary_error_retries_with_photo_then_succeeds(
     row = load(advisory_id)
     assert row.status == AdvisoryStatus.completed
     assert row.response_text == "It is rust."
-    assert sent == [(PHONE, "It is rust.")]
+    assert sent == []
     assert len(history) == 1
 
 
-def test_exhausted_retries_fail_with_one_apology(
+def test_exhausted_retries_fail_the_row(
     use_llm, make_advisory, load, sent, history, retries
 ):
     llm = use_llm(*[ModelAPIError("503") for _ in range(4)])
@@ -178,7 +182,7 @@ def test_exhausted_retries_fail_with_one_apology(
     assert row.status == AdvisoryStatus.failed
     assert row.response_text is None
     assert row.image_b64 is None
-    assert sent == [(PHONE, advisory_tasks.FAILURE_REPLY)]
+    assert sent == []
     assert history == []
 
 
@@ -193,13 +197,15 @@ def test_permanent_error_fails_without_retrying(
     assert len(llm.calls) == 1
     assert retries == []
     assert load(advisory_id).status == AdvisoryStatus.failed
-    assert sent == [(PHONE, advisory_tasks.FAILURE_REPLY)]
+    assert sent == []
     assert history == []
 
 
-def test_web_failure_sends_no_whatsapp_message(use_llm, make_advisory, load, sent):
+def test_old_whatsapp_row_is_answered_without_sending(use_llm, make_advisory, load, sent):
+    """A WhatsApp row queued by older code is finished, but WhatsApp sending
+    belongs to process_farmer_messages now."""
     use_llm(ModelAuthenticationError("bad key"))
-    advisory_id = make_advisory(channel="web")
+    advisory_id = make_advisory(channel="whatsapp")
 
     run(advisory_id)
 
@@ -293,26 +299,3 @@ def test_llm_limits_fit_inside_the_task_time_limit():
 
     llm = advisory_agent.llm
     assert llm.timeout * llm.max_retries <= celery_app.conf.task_soft_time_limit
-
-
-# ── Unregistered farmers ──────────────────────────────────────
-
-def test_unregistered_farmer_gets_one_apology_after_retries(engine, use_llm, sent):
-    llm = use_llm(*[ModelAPIError("503") for _ in range(3)])
-    result = advisory_tasks.process_whatsapp_message.apply(
-        kwargs={"phone": PHONE, "text": "hello"}
-    )
-
-    assert len(llm.calls) == 3
-    assert result.get()["status"] == "failed"
-    assert sent == [(PHONE, advisory_tasks.FAILURE_REPLY)]
-
-
-def test_unregistered_farmer_permanent_error_does_not_retry(engine, use_llm, sent):
-    llm = use_llm(ModelAuthenticationError("bad key"))
-    advisory_tasks.process_whatsapp_message.apply(
-        kwargs={"phone": PHONE, "text": "hello"}
-    )
-
-    assert len(llm.calls) == 1
-    assert sent == [(PHONE, advisory_tasks.FAILURE_REPLY)]

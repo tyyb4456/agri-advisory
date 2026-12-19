@@ -40,10 +40,15 @@ def redis(monkeypatch):
 @pytest.fixture
 def reports(monkeypatch):
     """Captures outgoing reports as (phone, text)."""
+    from app.services.whatsapp import SendResult
+
     sent = []
-    monkeypatch.setattr(
-        report_tasks, "_send_whatsapp", lambda phone, text: sent.append((phone, text))
-    )
+
+    def fake_send(phone, text):
+        sent.append((phone, text))
+        return SendResult(ok=True, message_id=f"wamid.r{len(sent)}")
+
+    monkeypatch.setattr(report_tasks, "send_whatsapp_sync", fake_send)
     return sent
 
 

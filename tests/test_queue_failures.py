@@ -1,4 +1,8 @@
-"""M2: a message must survive a queue failure, and must be answered only once."""
+"""M2: a message must survive a queue failure, and must be answered only once.
+
+Since Phase 3 the WhatsApp dedupe is the unique message_id in whatsapp_messages,
+not a Redis key. More WhatsApp cases are in test_message_flow.py.
+"""
 
 import time
 import uuid
@@ -10,14 +14,13 @@ from sqlalchemy.orm import Session
 
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
+from app.models.whatsapp_message import MessageStatus, WhatsAppMessage
 from app.services import advisory_agent
 from app.tasks import advisory_tasks
 from fakes import FakeQueue, post_signed, whatsapp_payload
 
 PHONE = "+923001234567"
 PHOTO = "cGhvdG8="
-DEDUPE_KEY = "whatsapp:processed:wamid.1"
-DAY = 24 * 60 * 60
 LOCATION = {
     "type": "location",
     "location": {"latitude": 31.5, "longitude": 74.3},
@@ -29,7 +32,7 @@ def queue(monkeypatch):
     return FakeQueue().replace(
         monkeypatch,
         advisory_tasks.process_advisory_request,
-        advisory_tasks.process_whatsapp_message,
+        advisory_tasks.process_farmer_messages,
     )
 
 
@@ -71,7 +74,7 @@ def add_row(engine, farmer):
                 farmer_phone=PHONE,
                 query_text="question",
                 image_b64=PHOTO,
-                channel="whatsapp",
+                channel="web",
                 status=status,
                 **{"created_at": when, "updated_at": when, **overrides},
             )
@@ -88,16 +91,25 @@ def send(client, **content):
 
 # ── Webhook ───────────────────────────────────────────────────
 
+@pytest.fixture
+def messages(engine):
+    def _messages():
+        with Session(engine) as db:
+            return db.execute(select(WhatsAppMessage)).scalars().all()
+
+    return _messages
+
+
 def test_registered_message_survives_queue_failure(
-    client, queue, redis, farmer, rows, turns, sent
+    client, queue, farmer, rows, messages, turns, sent
 ):
     queue.broken = True
     assert send(client, **LOCATION).status_code == 503
-    assert DEDUPE_KEY not in redis.ttls
+    assert [m.status for m in messages()] == [MessageStatus.queued]
 
     queue.broken = False
     assert send(client, **LOCATION).status_code == 200
-    queue.work()
+    queue.work_all()
 
     assert [row.status for row in rows()] == [AdvisoryStatus.completed]
     assert (turns[0]["latitude"], turns[0]["longitude"]) == (31.5, 74.3)
@@ -105,56 +117,46 @@ def test_registered_message_survives_queue_failure(
 
 
 def test_unregistered_message_survives_queue_failure(
-    client, queue, redis, turns, sent
+    client, queue, messages, turns, sent
 ):
     queue.broken = True
     assert send(client).status_code == 503
-    assert DEDUPE_KEY not in redis.ttls
 
     queue.broken = False
     assert send(client).status_code == 200
-    queue.work()
+    queue.work_all()
+    assert sent == [(PHONE, "answer")]
+    assert [m.status for m in messages()] == [MessageStatus.answered]
+
+
+def test_duplicate_delivery_is_answered_once(client, queue, farmer, rows, messages, turns, sent):
+    send(client)
+    send(client)
+    queue.work_all()
+
+    assert len(messages()) == 1
+    assert len(rows()) == 1
+    assert len(turns) == 1
     assert sent == [(PHONE, "answer")]
 
 
-def test_duplicate_delivery_is_ignored(client, queue, redis, farmer, rows):
-    send(client)
-    response = send(client)
-
-    assert response.json()["note"] == "already processed"
-    assert len(queue.jobs) == 1
-    assert len(rows()) == 1
-    assert redis.ttls[DEDUPE_KEY] == DAY
-
-
-def test_finished_message_is_ignored_even_without_redis_key(
-    client, queue, redis, add_row
-):
-    add_row(status=AdvisoryStatus.completed, message_id="wamid.1")
-    assert send(client).json()["note"] == "already processed"
+def test_finished_message_is_ignored(client, queue, engine):
+    with Session(engine) as db:
+        db.add(WhatsAppMessage(
+            message_id="wamid.1", phone=PHONE, kind="text", text="hi",
+            sent_at=datetime.utcnow(), status=MessageStatus.answered,
+        ))
+        db.commit()
+    assert send(client).status_code == 200
     assert queue.jobs == []
 
 
-def test_key_is_short_lived_until_the_message_is_queued(
-    client, queue, redis, farmer, monkeypatch
-):
-    seen = []
-    task = advisory_tasks.process_advisory_request
-    monkeypatch.setattr(
-        task, "delay", lambda *a, **k: seen.append(redis.ttls[DEDUPE_KEY])
-    )
-    send(client)
-    assert seen == [60]
-    assert redis.ttls[DEDUPE_KEY] == DAY
-
-
-def test_redis_error_after_queueing_does_not_cause_a_resend(
-    client, queue, redis, farmer, monkeypatch
-):
-    async def fail(*args):
+def test_webhook_does_not_need_redis(client, queue, redis, monkeypatch):
+    async def fail(*args, **kwargs):
         raise ConnectionError("redis down")
 
-    monkeypatch.setattr(redis, "expire", fail)
+    for name in ("get", "set", "expire", "delete"):
+        monkeypatch.setattr(redis, name, fail)
     assert send(client).status_code == 200
     assert len(queue.jobs) == 1
 
@@ -175,7 +177,7 @@ def test_old_pending_row_is_requeued_once_and_answered(
 
     queue.work()
     assert rows()[0].status == AdvisoryStatus.completed
-    assert sent == [(PHONE, "answer")]
+    assert sent == []  # a web row: the page polls for the answer
 
 
 def test_recent_pending_row_is_left_alone(queue, add_row, rows):
@@ -222,7 +224,7 @@ def test_job_queued_twice_is_answered_once(queue, add_row, turns, sent):
         advisory_tasks.process_advisory_request.delay(advisory_id)
     queue.work()
     assert len(turns) == 1
-    assert sent == [(PHONE, "answer")]
+    assert sent == []
 
 
 def test_second_worker_skips_a_row_being_processed(add_row, turns, rows):
@@ -269,7 +271,6 @@ def test_retry_still_runs_when_row_could_not_be_reset(
 
     assert len(attempts) == 2
     assert rows()[0].status == AdvisoryStatus.completed
-    assert sent == [(PHONE, "answer")]
 
 
 # ── Web routes ────────────────────────────────────────────────

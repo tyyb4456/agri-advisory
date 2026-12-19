@@ -16,7 +16,7 @@ def queue(monkeypatch):
     return FakeQueue().replace(
         monkeypatch,
         advisory_tasks.process_advisory_request,
-        advisory_tasks.process_whatsapp_message,
+        advisory_tasks.process_farmer_messages,
     )
 
 

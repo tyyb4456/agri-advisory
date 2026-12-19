@@ -66,6 +66,39 @@ class FakeAsyncRedis:
         return self.counts[key]
 
 
+class FakeRedis:
+    """Stands in for the workers' Redis connection, including the farmer lock."""
+
+    def __init__(self):
+        self.values = {}
+        self.expiry_ms = {}
+
+    def set(self, key, value, nx=False, ex=None, px=None):
+        if nx and key in self.values:
+            return None
+        self.values[key] = value
+        self.expiry_ms[key] = px if px is not None else (ex * 1000 if ex else None)
+        return True
+
+    def get(self, key):
+        return self.values.get(key)
+
+    def delete(self, *keys):
+        for key in keys:
+            self.values.pop(key, None)
+            self.expiry_ms.pop(key, None)
+
+    def eval(self, script, numkeys, key, token):
+        """Only the lock release script is supported: delete if the token matches."""
+        from app.services import locks
+
+        assert script == locks.RELEASE_SCRIPT and numkeys == 1
+        if self.values.get(key) == token:
+            self.delete(key)
+            return 1
+        return 0
+
+
 class FakeQueue:
     """Stands in for the Celery broker."""
 
@@ -76,18 +109,39 @@ class FakeQueue:
     def replace(self, monkeypatch, *tasks):
         for task in tasks:
             monkeypatch.setattr(task, "delay", self.delay_for(task))
+            monkeypatch.setattr(task, "apply_async", self.apply_async_for(task))
         return self
+
+    def _add(self, task, args, kwargs, countdown=None):
+        if self.broken:
+            raise ConnectionError("broker down")
+        self.jobs.append((task, tuple(args or ()), dict(kwargs or {}), countdown))
 
     def delay_for(self, task):
         def delay(*args, **kwargs):
-            if self.broken:
-                raise ConnectionError("broker down")
-            self.jobs.append((task, args, kwargs))
+            self._add(task, args, kwargs)
 
         return delay
+
+    def apply_async_for(self, task):
+        def apply_async(args=None, kwargs=None, countdown=None, **options):
+            self._add(task, args, kwargs, countdown)
+
+        return apply_async
 
     def work(self):
         """Run everything queued so far, as a worker would."""
         jobs, self.jobs = self.jobs, []
-        for task, args, kwargs in jobs:
+        for task, args, kwargs, _countdown in jobs:
             task.apply(args=args, kwargs=kwargs)
+
+    def work_all(self, clock=None, limit=100):
+        """Run jobs until none are left, moving the clock forward for delayed ones."""
+        for _ in range(limit):
+            if not self.jobs:
+                return
+            task, args, kwargs, countdown = self.jobs.pop(0)
+            if countdown and clock is not None:
+                clock.advance(countdown)
+            task.apply(args=args, kwargs=kwargs)
+        raise AssertionError("jobs kept coming: a loop?")

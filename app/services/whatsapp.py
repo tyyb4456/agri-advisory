@@ -1,30 +1,53 @@
 # app/services/whatsapp.py
 
+import asyncio
 import logging
+from dataclasses import dataclass
+from datetime import datetime
+
 import httpx
+
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
 GRAPH_URL = "https://graph.facebook.com/v25.0"
 
-WHATSAPP_API_URL = f"{GRAPH_URL}/{settings.WHATSAPP_PHONE_NUMBER_ID}/messages"
+# Replaced in tests with httpx.MockTransport. None means the real network.
+_transport: httpx.AsyncBaseTransport | None = None
 
-HEADERS = {
-    "Authorization": f"Bearer {settings.WHATSAPP_TOKEN}",
-    "Content-Type": "application/json",
-}
+# Meta error codes worth trying again later: unknown or temporary API errors
+# and rate limits. Everything else, such as 131047 (outside the 24-hour window)
+# or a bad token, will fail again.
+TEMPORARY_ERROR_CODES = {1, 2, 4, 80007, 130429, 131000, 131016, 131056}
+
+# Message types the agent can answer.
+SUPPORTED_TYPES = {"text", "image", "location"}
+# Not questions, so they get no reply at all.
+IGNORED_TYPES = {"reaction", "system"}
 
 
-async def send_whatsapp_message(to: str, text: str) -> bool:
+# ── Sending ───────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class SendResult:
+    """What WhatsApp said about one outgoing message."""
+
+    ok: bool
+    message_id: str | None = None   # Meta's id for the message, when accepted
+    temporary: bool = False         # worth trying again later
+    error: str | None = None
+
+
+async def send_whatsapp_message(to: str, text: str) -> SendResult:
     """
-    Send a text message to a WhatsApp number.
-    'to' must be in international format: +923001234567
-    Returns True if sent successfully.
+    Send a text message. 'to' is in international format, e.g. +923001234567.
+
+    "Accepted" only means Meta took the message. A later delivery failure, for
+    example outside the 24-hour window, arrives as a status webhook.
     """
     if not settings.WHATSAPP_TOKEN or not settings.WHATSAPP_PHONE_NUMBER_ID:
-        logger.warning("WhatsApp credentials not configured — skipping send")
-        return False
+        return SendResult(ok=False, error="WhatsApp sending is not configured")
 
     payload = {
         "messaging_product": "whatsapp",
@@ -32,123 +55,181 @@ async def send_whatsapp_message(to: str, text: str) -> bool:
         "type": "text",
         "text": {"body": text[:4096]},
     }
+    url = f"{GRAPH_URL}/{settings.WHATSAPP_PHONE_NUMBER_ID}/messages"
+    headers = {"Authorization": f"Bearer {settings.WHATSAPP_TOKEN}"}
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(
-                WHATSAPP_API_URL,
-                json=payload,
-                headers=HEADERS,
-            )
-            response.raise_for_status()
-            logger.info(f"WhatsApp message sent to {to}")
-            return True
+        async with httpx.AsyncClient(timeout=10.0, transport=_transport) as client:
+            response = await client.post(url, json=payload, headers=headers)
+    except httpx.TransportError as exc:
+        return SendResult(ok=False, temporary=True, error=f"network error: {exc!r}")
 
-    except httpx.HTTPStatusError as e:
-        logger.error(f"WhatsApp API error {e.response.status_code}: {e.response.text}")
-        return False
-    except Exception as e:
-        logger.error(f"WhatsApp send failed: {e}")
-        return False
+    if response.is_success:
+        try:
+            message_id = response.json()["messages"][0]["id"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            message_id = None
+        return SendResult(ok=True, message_id=message_id)
+
+    return _error_result(response)
 
 
-def extract_message_from_payload(payload: dict) -> dict | None:
+def _error_result(response: httpx.Response) -> SendResult:
+    code = None
+    message = response.text[:200]
+    try:
+        error = response.json().get("error") or {}
+        code = error.get("code")
+        message = error.get("message") or message
+    except (ValueError, AttributeError):
+        pass
+
+    temporary = (
+        response.status_code >= 500
+        or response.status_code == 429
+        or code in TEMPORARY_ERROR_CODES
+    )
+    detail = f"HTTP {response.status_code}"
+    if code is not None:
+        detail += f", code {code}"
+    return SendResult(ok=False, temporary=temporary, error=f"{detail}: {message}")
+
+
+def send_whatsapp_sync(to: str, text: str) -> SendResult:
     """
-    Parse the real WhatsApp Cloud API webhook payload.
+    The one way Celery tasks send WhatsApp messages. Never raises; logs the result.
+    """
+    try:
+        result = asyncio.run(send_whatsapp_message(to, text))
+    except Exception as exc:   # includes Celery's soft time limit
+        result = SendResult(ok=False, temporary=True, error=f"send crashed: {exc!r}")
 
-    Handles three message types:
-      - text     : plain text from the farmer
-      - image    : photo (with optional caption)
-      - location : WhatsApp Live Location or static pin
+    if result.ok:
+        logger.info(f"WhatsApp accepted a message to {to}, id {result.message_id}")
+    else:
+        kind = "temporary" if result.temporary else "permanent"
+        logger.warning(
+            f"WhatsApp message to {to} was NOT sent ({kind} error): {result.error}"
+        )
+    return result
 
-    Returns a normalised dict:
+
+# ── Reading webhooks ──────────────────────────────────────────
+
+def _items(container, key) -> list:
+    """container[key] if it is a list of dicts, else []. Meta payloads vary."""
+    if not isinstance(container, dict):
+        return []
+    value = container.get(key)
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _webhook_values(payload) -> list[dict]:
+    values = []
+    for entry in _items(payload, "entry"):
+        for change in _items(entry, "changes"):
+            value = change.get("value")
+            if isinstance(value, dict):
+                values.append(value)
+    return values
+
+
+def _sent_at(msg: dict) -> datetime:
+    try:
+        return datetime.utcfromtimestamp(int(msg.get("timestamp")))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return datetime.utcnow()
+
+
+def extract_messages(payload) -> list[dict]:
+    """
+    Every farmer message in a WhatsApp Cloud API webhook, in payload order.
+
+    Each item:
     {
         "message_id":  str,
-        "from_number": str,    # e.g. "+923001234567"
-        "type":        "text" | "image" | "location",
+        "from_number": str,          # e.g. "+923001234567"
+        "kind":        "text" | "image" | "location" | "unsupported" | "ignored",
+        "meta_type":   str,          # Meta's own type, e.g. "audio"
         "text":        str | None,
-        "image_url":   str | None,   # Graph API URL — needs Bearer auth to fetch
-        "latitude":    float | None, # set for type="location" only
-        "longitude":   float | None, # set for type="location" only
+        "image_url":   str | None,   # Graph API URL; needs the token to fetch
+        "latitude":    float | None,
+        "longitude":   float | None,
+        "sent_at":     datetime,     # from Meta's timestamp, UTC
     }
 
-    Returns None for delivery receipts, read receipts, status updates,
-    and unhandled types (audio, video, document, sticker, contacts, etc.)
+    Delivery and read receipts are not messages and are never returned.
     """
-    try:
-        entry = payload.get("entry", [])
-        if not entry:
-            return None
+    found = []
+    for value in _webhook_values(payload):
+        for msg in _items(value, "messages"):
+            message_id = msg.get("id")
+            sender = msg.get("from")
+            if not message_id or not sender:
+                logger.warning("WhatsApp message without an id or sender, skipped")
+                continue
+            found.append(_normalise(msg, str(message_id), "+" + str(sender).lstrip("+")))
+    return found
 
-        changes = entry[0].get("changes", [])
-        if not changes:
-            return None
 
-        value = changes[0].get("value", {})
-        messages = value.get("messages", [])
-        if not messages:
-            # delivery receipts / status updates — not a user message
-            return None
+def _normalise(msg: dict, message_id: str, from_number: str) -> dict:
+    meta_type = str(msg.get("type") or "unknown")
+    item = {
+        "message_id":  message_id,
+        "from_number": from_number,
+        "kind":        "unsupported",
+        "meta_type":   meta_type,
+        "text":        None,
+        "image_url":   None,
+        "latitude":    None,
+        "longitude":   None,
+        "sent_at":     _sent_at(msg),
+    }
 
-        msg         = messages[0]
-        from_number = "+" + msg.get("from", "")
-        message_id  = msg.get("id")
-        msg_type    = msg.get("type")
+    if meta_type in IGNORED_TYPES:
+        item["kind"] = "ignored"
 
-        # ── Text ──────────────────────────────────────────────
-        if msg_type == "text":
-            return {
-                "message_id":  message_id,
-                "from_number": from_number,
-                "type":        "text",
-                "text":        msg.get("text", {}).get("body"),
-                "image_url":   None,
-                "latitude":    None,
-                "longitude":   None,
-            }
+    elif meta_type == "text":
+        item["kind"] = "text"
+        item["text"] = (msg.get("text") or {}).get("body")
 
-        # ── Image ─────────────────────────────────────────────
-        elif msg_type == "image":
-            image_id  = msg.get("image", {}).get("id")
-            caption   = msg.get("image", {}).get("caption")   # optional
-            # Store as Graph API endpoint; advisory_agent fetches bytes with token
-            image_url = f"{GRAPH_URL}/{image_id}"
-            return {
-                "message_id":  message_id,
-                "from_number": from_number,
-                "type":        "image",
-                "text":        caption,
-                "image_url":   image_url,
-                "latitude":    None,
-                "longitude":   None,
-            }
+    elif meta_type == "image":
+        image = msg.get("image") or {}
+        if image.get("id"):
+            item["kind"] = "image"
+            item["text"] = image.get("caption")   # optional
+            item["image_url"] = f"{GRAPH_URL}/{image['id']}"
 
-        # ── Location (Live Location or static pin) ────────────
-        elif msg_type == "location":
-            loc = msg.get("location", {})
-            lat = loc.get("latitude")
-            lng = loc.get("longitude")
-            if lat is None or lng is None:
-                logger.warning(f"Location message missing lat/lng from {from_number}")
-                return None
-            return {
-                "message_id":  message_id,
-                "from_number": from_number,
-                "type":        "location",
-                "text":        None,
-                "image_url":   None,
-                "latitude":    float(lat),
-                "longitude":   float(lng),
-            }
+    elif meta_type == "location":
+        location = msg.get("location") or {}
+        try:
+            item["latitude"] = float(location["latitude"])
+            item["longitude"] = float(location["longitude"])
+            item["kind"] = "location"
+        except (KeyError, TypeError, ValueError):
+            item["latitude"] = item["longitude"] = None
 
-        # ── Unsupported types ─────────────────────────────────
-        else:
-            logger.info(
-                f"Unhandled WhatsApp message type '{msg_type}' "
-                f"from {from_number} — ignoring"
-            )
-            return None
+    if item["kind"] == "unsupported":
+        logger.info(f"Unsupported WhatsApp message '{meta_type}' from {from_number}")
+    return item
 
-    except Exception as e:
-        logger.error(f"Failed to parse WhatsApp payload: {e}")
-        return None
+
+def extract_failed_deliveries(payload) -> list[dict]:
+    """Status callbacks saying one of our messages could not be delivered."""
+    failures = []
+    for value in _webhook_values(payload):
+        for status in _items(value, "statuses"):
+            if status.get("status") != "failed":
+                continue
+            errors = "; ".join(
+                f"code {error.get('code')}: {error.get('title') or error.get('message')}"
+                for error in _items(status, "errors")
+            ) or "no reason given"
+            failures.append({
+                "message_id": status.get("id"),
+                "recipient":  status.get("recipient_id"),
+                "error":      errors,
+            })
+    return failures

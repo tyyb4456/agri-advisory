@@ -42,6 +42,9 @@ class AdvisoryRequest(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
     )
+    # Set each time a worker claims the row. The stuck-job cleanup uses this,
+    # not updated_at, which does not move when a retry writes the same status.
+    processing_started_at: Mapped[datetime | None] = mapped_column(DateTime)
 
     # Relationship — lets us do advisory.farmer without a separate query
     farmer: Mapped["Farmer"] = relationship(  # noqa: F821
