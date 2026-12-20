@@ -2,10 +2,13 @@
 
 import uuid
 from datetime import datetime
-from sqlalchemy import String, DateTime, Text, Boolean, Index
+from sqlalchemy import Boolean, CheckConstraint, Index, String
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from app.core.time import utcnow
 from app.models import Base
+from app.models.types import UTCDateTime
+from app.schemas.types import E164_SQL
 from app.models.advisory import AdvisoryRequest
 from app.models.field import Field
 
@@ -23,9 +26,9 @@ class Farmer(Base):
     preferred_language: Mapped[str] = mapped_column(String(10), default="ur")
     crop_profile: Mapped[dict | None] = mapped_column(JSONB)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
+        UTCDateTime, default=utcnow, onupdate=utcnow, nullable=False
     )
 
     # Relationships — allow ORM-level joins instead of N+1 queries
@@ -45,6 +48,11 @@ class Farmer(Base):
     __table_args__ = (
         Index("ix_farmers_is_active", "is_active"),
         Index("ix_farmers_district", "district"),
+        CheckConstraint("preferred_language IN ('ur', 'en')", name="language"),
+        # A regex, so Postgres only. The app normalises every phone the same way.
+        CheckConstraint(
+            f"phone_number ~ '{E164_SQL}'", name="phone_e164"
+        ).ddl_if(dialect="postgresql"),
     )
 
     def __repr__(self):

@@ -6,7 +6,7 @@ not a Redis key. More WhatsApp cases are in test_message_flow.py.
 
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -17,7 +17,7 @@ from app.models.farmer import Farmer
 from app.models.whatsapp_message import MessageStatus, WhatsAppMessage
 from app.services import advisory_agent
 from app.tasks import advisory_tasks
-from fakes import FakeQueue, post_signed, whatsapp_payload
+from fakes import FakeQueue, image_bytes, post_signed, whatsapp_payload
 
 PHONE = "+923001234567"
 PHOTO = "cGhvdG8="
@@ -68,7 +68,7 @@ def rows(engine):
 @pytest.fixture
 def add_row(engine, farmer):
     def _add(status=AdvisoryStatus.pending, age=timedelta(0), **overrides):
-        when = datetime.utcnow() - age
+        when = datetime.now(UTC) - age
         with Session(engine) as db:
             row = AdvisoryRequest(
                 farmer_phone=PHONE,
@@ -144,7 +144,7 @@ def test_finished_message_is_ignored(client, queue, engine):
     with Session(engine) as db:
         db.add(WhatsAppMessage(
             message_id="wamid.1", phone=PHONE, kind="text", text="hi",
-            sent_at=datetime.utcnow(), status=MessageStatus.answered,
+            sent_at=datetime.now(UTC), status=MessageStatus.answered,
         ))
         db.commit()
     assert send(client).status_code == 200
@@ -236,8 +236,8 @@ def test_second_worker_skips_a_row_being_processed(add_row, turns, rows):
 
 def test_row_can_be_claimed_only_once(add_row):
     advisory_id = uuid.UUID(add_row())
-    assert advisory_tasks._claim_advisory(advisory_id) is True
-    assert advisory_tasks._claim_advisory(advisory_id) is False
+    assert advisory_tasks._claim_advisory(advisory_id) is not None
+    assert advisory_tasks._claim_advisory(advisory_id) is None
 
 
 def test_redelivered_job_resumes_after_a_worker_crash(add_row, turns, rows):
@@ -285,7 +285,7 @@ def scan(client):
     return client.post(
         "/api/v1/detections/scan",
         data={"farmer_phone": PHONE},
-        files={"image": ("leaf.jpg", b"x" * 2000, "image/jpeg")},
+        files={"image": ("leaf.jpg", image_bytes("JPEG"), "image/jpeg")},
     )
 
 

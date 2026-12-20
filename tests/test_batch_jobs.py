@@ -165,7 +165,7 @@ def test_greeting_does_not_assume_the_farmer_is_a_man(queue, add_farmer, reports
 
 
 def test_report_does_not_show_the_estimated_health_score(queue, add_farmer, reports):
-    add_farmer("+921", name="North Field", ndvi_score=0.2)
+    add_farmer("+921", name="North Field")
     report_to_all()
     queue.work()
 

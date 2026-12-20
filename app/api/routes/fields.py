@@ -1,4 +1,6 @@
-# app/api/v1/fields.py
+# app/api/routes/fields.py
+
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,7 +9,9 @@ from sqlalchemy import select
 from app.core.dependencies import get_db, require_extension_worker, require_farmer_portal
 from app.core.rate_limit import farmer_registration_limit
 from app.models.field import Field
+from app.models.farmer import Farmer
 from app.schemas.field import FieldCreate, FieldResponse
+from app.schemas.types import Phone
 
 router = APIRouter()
 
@@ -31,9 +35,8 @@ async def create_field(
     Validates that the farmer_phone actually exists before creating the field,
     so random phone numbers can't be used to create orphaned field records.
     """
-    from app.models.farmer import Farmer
     farmer = await db.scalar(
-        select(Farmer).where(
+        select(Farmer.id).where(
             Farmer.phone_number == payload.farmer_phone,
             Farmer.is_active == True,
         )
@@ -57,7 +60,7 @@ async def create_field(
     dependencies=[Depends(require_extension_worker)],
 )
 async def get_fields_for_farmer(
-    farmer_phone: str,
+    farmer_phone: Phone,
     db: AsyncSession = Depends(get_db),
 ):
     """Extension workers and admins only."""
@@ -66,6 +69,7 @@ async def get_fields_for_farmer(
             Field.farmer_phone == farmer_phone,
             Field.is_active == True,
         )
+        .order_by(Field.created_at.desc())
     )
     return result.scalars().all()
 
@@ -75,12 +79,9 @@ async def get_fields_for_farmer(
     response_model=FieldResponse,
     dependencies=[Depends(require_extension_worker)],
 )
-async def get_field(field_id: str, db: AsyncSession = Depends(get_db)):
+async def get_field(field_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     """Extension workers and admins only."""
-    import uuid
-    result = await db.execute(
-        select(Field).where(Field.id == uuid.UUID(field_id))
-    )
+    result = await db.execute(select(Field).where(Field.id == field_id))
     field = result.scalar_one_or_none()
     if not field:
         raise HTTPException(status_code=404, detail="Field not found")
@@ -92,12 +93,9 @@ async def get_field(field_id: str, db: AsyncSession = Depends(get_db)):
     status_code=204,
     dependencies=[Depends(require_extension_worker)],
 )
-async def delete_field(field_id: str, db: AsyncSession = Depends(get_db)):
-    """Extension workers and admins only."""
-    import uuid
-    result = await db.execute(
-        select(Field).where(Field.id == uuid.UUID(field_id))
-    )
+async def delete_field(field_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    """Extension workers and admins only. Closes the field; nothing is erased."""
+    result = await db.execute(select(Field).where(Field.id == field_id))
     field = result.scalar_one_or_none()
     if not field:
         raise HTTPException(status_code=404, detail="Field not found")

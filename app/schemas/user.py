@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Annotated
 from pydantic import AfterValidator, BaseModel, EmailStr
 from app.models.user import UserRole
+from app.schemas.types import Phone
 
 MIN_PASSWORD_LENGTH = 12
 MAX_PASSWORD_BYTES = 72  # bcrypt ignores everything after this
@@ -19,7 +20,7 @@ def _check_password(password: str) -> str:
 class UserCreate(BaseModel):
     email: EmailStr
     password: Annotated[str, AfterValidator(_check_password)]
-    phone_number: str | None = None
+    phone_number: Phone | None = None
     role: UserRole = UserRole.farmer
 
 class UserResponse(BaseModel):

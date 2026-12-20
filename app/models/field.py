@@ -2,11 +2,13 @@
 
 import uuid
 from datetime import datetime
-from sqlalchemy import String, DateTime, Float, ForeignKey, Text, Boolean, Index
+from sqlalchemy import Boolean, CheckConstraint, Float, ForeignKey, Index, String
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from app.core.time import utcnow
 from app.models import Base
-# from app.models.farmer import Farmer
+from app.models.types import UTCDateTime
+from app.schemas.types import CROPS, MAX_AREA_HA
 
 
 class Field(Base):
@@ -25,19 +27,23 @@ class Field(Base):
     longitude: Mapped[float | None] = mapped_column(Float)
     soil_type: Mapped[str | None] = mapped_column(String(50))
     irrigation_method: Mapped[str | None] = mapped_column(String(50))
-    ndvi_score: Mapped[float | None] = mapped_column(Float)
-    ndvi_updated_at: Mapped[datetime | None] = mapped_column(DateTime)
     extra_data: Mapped[dict | None] = mapped_column(JSONB)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
     # Relationship back to Farmer — enables farmer.fields and field.farmer
     farmer: Mapped["Farmer"] = relationship("Farmer", back_populates="fields")  # noqa: F821
 
-    # Explicit indexes — these were missing, causing full table scans
     __table_args__ = (
-        Index("ix_fields_farmer_phone", "farmer_phone"),
         Index("ix_fields_farmer_phone_active", "farmer_phone", "is_active"),
         Index("ix_fields_lat_lng", "latitude", "longitude"),
-        Index("ix_fields_ndvi_score", "ndvi_score"),
+        CheckConstraint("latitude BETWEEN -90 AND 90", name="latitude"),
+        CheckConstraint("longitude BETWEEN -180 AND 180", name="longitude"),
+        CheckConstraint(
+            "(latitude IS NULL) = (longitude IS NULL)", name="location_complete"
+        ),
+        CheckConstraint(f"area_ha > 0 AND area_ha <= {MAX_AREA_HA}", name="area"),
+        CheckConstraint(
+            "crop_type IN (" + ", ".join(f"'{c}'" for c in CROPS) + ")", name="crop"
+        ),
     )

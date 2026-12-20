@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core import sync_db
 from app.core.config import settings
+from app.core.time import utcnow
 from app.services import locks
 from app.services.whatsapp import send_whatsapp_sync
 from app.tasks.celery_app import celery_app
@@ -55,7 +56,7 @@ PENDING_EXPIRES_AFTER = timedelta(hours=24)
 
 def _now() -> datetime:
     """The current UTC time. Replaced in tests."""
-    return datetime.utcnow()
+    return utcnow()
 
 
 def lock_key(phone: str) -> str:
@@ -393,6 +394,7 @@ def _open_advisory(job: _Job):
                 message_id=job.message_id,
                 query_text=query_text,
                 image_url=job.image_url,
+                has_image=job.image_url is not None,
                 channel="whatsapp",
             )
             db.add(advisory)
@@ -454,37 +456,36 @@ def process_advisory_request(
 
         # A redelivered job means its previous worker died while processing.
         redelivered = (self.request.delivery_info or {}).get("redelivered", False)
-        if not _claim_advisory(
+        claim = _claim_advisory(
             uuid.UUID(advisory_request_id),
             allow_processing=reclaim or bool(redelivered),
-        ):
+        )
+        if claim is None:
             logger.info(
                 f"Advisory {advisory_request_id} is missing, finished or "
                 f"being handled by another worker"
             )
             return
 
-        with Session(sync_db.engine) as db:
-            advisory = db.get(AdvisoryRequest, uuid.UUID(advisory_request_id))
-            if not advisory:
-                logger.error(f"Advisory {advisory_request_id} not found")
-                return
+        # No database session is open from here until the answer is saved: the
+        # agent can take a minute, and the photo was copied out by the claim.
+        response = run_agent_turn(
+            phone=claim.farmer_phone,
+            text=claim.query_text,
+            image_url=claim.image_url,
+            image_b64=claim.image_b64,
+            image_media_type=claim.image_media_type,
+        )
 
-            response = run_agent_turn(
-                phone=advisory.farmer_phone,
-                text=advisory.query_text,
-                image_url=advisory.image_url,
-                image_b64=advisory.image_b64,
-                image_media_type=advisory.image_media_type,
+        if not _finish_advisory(claim, response):
+            logger.warning(
+                f"Advisory {advisory_request_id} was closed by the cleanup job "
+                f"while the agent ran; the answer is not saved"
             )
+            return {"status": "lost", "request_id": advisory_request_id}
 
-            advisory.status        = AdvisoryStatus.completed
-            advisory.response_text = response
-            advisory.image_b64     = None
-            db.commit()
-
-            logger.info(f"Completed advisory {advisory_request_id}")
-            return {"status": "completed", "request_id": advisory_request_id}
+        logger.info(f"Completed advisory {advisory_request_id}")
+        return {"status": "completed", "request_id": advisory_request_id}
 
     except Exception as exc:
         logger.error(
@@ -518,14 +519,31 @@ def process_advisory_request(
         )
 
 
-def _claim_advisory(advisory_id: uuid.UUID, allow_processing: bool = False) -> bool:
-    """Atomically move a row to processing. Only one worker can succeed."""
+@dataclass
+class _Claim:
+    """A claimed web advisory, copied out of the database session."""
+
+    id: uuid.UUID
+    started: datetime
+    farmer_phone: str
+    query_text: str | None
+    image_url: str | None
+    image_b64: str | None
+    image_media_type: str | None
+
+
+def _claim_advisory(advisory_id: uuid.UUID, allow_processing: bool = False) -> _Claim | None:
+    """
+    Atomically move a row to processing and copy out what the agent needs.
+    Only one worker can succeed; the others get None.
+    """
     from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 
     claimable = [AdvisoryStatus.pending]
     if allow_processing:
         claimable.append(AdvisoryStatus.processing)
 
+    started = _now()
     with Session(sync_db.engine) as db:
         result = db.execute(
             update(AdvisoryRequest)
@@ -533,10 +551,53 @@ def _claim_advisory(advisory_id: uuid.UUID, allow_processing: bool = False) -> b
                 AdvisoryRequest.id == advisory_id,
                 AdvisoryRequest.status.in_(claimable),
             )
-            .values(status=AdvisoryStatus.processing, processing_started_at=_now())
+            .values(status=AdvisoryStatus.processing, processing_started_at=started)
         )
         db.commit()
-        return result.rowcount == 1
+        if result.rowcount != 1:
+            return None
+        row = db.execute(
+            select(
+                AdvisoryRequest.farmer_phone,
+                AdvisoryRequest.query_text,
+                AdvisoryRequest.image_url,
+                AdvisoryRequest.image_b64,
+                AdvisoryRequest.image_media_type,
+            ).where(AdvisoryRequest.id == advisory_id)
+        ).one()
+    return _Claim(advisory_id, started, *row)
+
+
+def _finish_advisory(claim: _Claim, response: str) -> bool:
+    """
+    Save the answer and erase the photo, but only if the row is still ours: the
+    cleanup job may have failed it while the agent ran. The photo is erased
+    either way.
+    """
+    from app.models.advisory import AdvisoryRequest, AdvisoryStatus
+
+    with Session(sync_db.engine) as db:
+        saved = db.execute(
+            update(AdvisoryRequest)
+            .where(
+                AdvisoryRequest.id == claim.id,
+                AdvisoryRequest.status == AdvisoryStatus.processing,
+                AdvisoryRequest.processing_started_at == claim.started,
+            )
+            .values(
+                status=AdvisoryStatus.completed,
+                response_text=response,
+                image_b64=None,
+            )
+        ).rowcount
+        if not saved:
+            db.execute(
+                update(AdvisoryRequest)
+                .where(AdvisoryRequest.id == claim.id)
+                .values(image_b64=None)
+            )
+        db.commit()
+    return bool(saved)
 
 
 def _set_pending_for_retry(advisory_request_id: str) -> bool:
@@ -765,7 +826,7 @@ def purge_stale_image_blobs():
     """
     from app.models.advisory import AdvisoryRequest
 
-    cutoff = datetime.utcnow() - timedelta(hours=24)
+    cutoff = _now() - timedelta(hours=24)
 
     try:
         with Session(sync_db.engine) as db:

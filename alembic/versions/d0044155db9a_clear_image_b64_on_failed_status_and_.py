@@ -4,6 +4,10 @@ Revision ID: d0044155db9a
 Revises: cec474569e17
 Create Date: 2026-03-23 12:43:31.381068
 
+This migration is empty. Despite its title it adds no trigger, index or
+backfill, and none exists in the database (checked 2026-12-20). The
+application code clears image_b64 itself, and purge_stale_image_blobs is the
+daily safety net. The revision stays because databases already record it.
 """
 from typing import Sequence, Union
 

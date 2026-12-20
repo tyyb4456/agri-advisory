@@ -26,6 +26,7 @@ from langchain.chat_models import init_chat_model
 from langchain_core.exceptions import ModelError, ModelInvalidRequestError
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.tools import tool
+from pydantic import BaseModel, ValidationError, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -33,6 +34,17 @@ from app.core import sync_db
 from app.core.config import settings
 from app.models.farmer import Farmer
 from app.models.field import Field
+from app.schemas.types import (
+    CROPS,
+    AreaHa,
+    Crop,
+    Language,
+    Latitude,
+    Longitude,
+    Name,
+    ShortText,
+)
+from app.services.images import NotAPhoto, check_photo
 from app.services.satellite import get_weather_for_field
 
 load_dotenv()
@@ -159,6 +171,43 @@ def _clear_pending_location(phone: str):
         redis_client.delete(_location_key(phone))
     except Exception as exc:
         logger.warning(f"Could not clear pending location for {phone}: {exc}")
+
+
+# ── Validated tool input ──────────────────────────────────────
+
+class ProfileChange(BaseModel):
+    """What save_farmer_profile may write. The same limits as the API."""
+
+    name: Name | None = None
+    district: Name | None = None
+    crop_type: Crop | None = None
+    village: Name | None = None
+    area_ha: AreaHa | None = None
+    soil_type: ShortText | None = None
+    irrigation_method: ShortText | None = None
+    preferred_language: Language | None = None
+    latitude: Latitude | None = None
+    longitude: Longitude | None = None
+
+    @model_validator(mode="after")
+    def location_needs_both_values(self):
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("give both latitude and longitude, or neither")
+        return self
+
+
+class LocationChange(BaseModel):
+    latitude: Latitude
+    longitude: Longitude
+
+
+def _explain(error: ValidationError) -> str:
+    """A short reason for the model, so it can ask the farmer again."""
+    reasons = []
+    for item in error.errors():
+        where = ".".join(str(part) for part in item["loc"]) or "input"
+        reasons.append(f"{where}: {item['msg']}")
+    return "; ".join(reasons)
 
 
 # ── Helpers ───────────────────────────────────────────────────
@@ -354,6 +403,15 @@ def _build_tools(
         if not b64:
             return "No photo was attached to this message."
 
+        try:
+            media_type = check_photo(base64.b64decode(b64))
+        except NotAPhoto as exc:
+            logger.warning(f"Unusable photo from {phone}: {exc}")
+            return (
+                "The file is not a photo that can be analysed. Ask the farmer to "
+                "send a clear crop photo."
+            )
+
         profile = _load_profile(phone)
         crop_type = profile.get("crop_type") if profile else None
         try:
@@ -401,87 +459,98 @@ def _build_tools(
         latitude: Optional[float] = None,
         longitude: Optional[float] = None,
     ) -> str:
-        """Save or update the farmer's profile and main field.
+        """Save a new farmer's profile, or change details of a registered farmer.
 
-        Only call after collecting at least name, district, and crop_type.
-        Missing optional values may be omitted.
+        A new farmer needs at least name, district and crop_type. For a farmer
+        who is already registered, pass only the details that change: only the
+        details given are saved, and everything else is kept.
+
+        crop_type must be one of: wheat, cotton, rice, sugarcane, maize, other.
+        Use "other" for any other crop. area_ha is the field size in hectares.
+        preferred_language is "ur" or "en".
         """
-        if not (name and district and crop_type):
-            return "Cannot save yet: name, district, and crop_type are required."
+        try:
+            change = ProfileChange(
+                name=name,
+                district=district,
+                crop_type=crop_type,
+                village=village,
+                area_ha=area_ha,
+                soil_type=soil_type,
+                irrigation_method=irrigation_method,
+                preferred_language=preferred_language,
+                latitude=latitude,
+                longitude=longitude,
+            )
+        except ValidationError as exc:
+            return (
+                f"Cannot save: {_explain(exc)}. crop_type must be one of: "
+                f"{', '.join(CROPS)}. Nothing was changed."
+            )
 
-        lat = latitude if latitude is not None else ctx_latitude
-        lng = longitude if longitude is not None else ctx_longitude
+        lat, lng = change.latitude, change.longitude
+        if lat is None and ctx_latitude is not None and ctx_longitude is not None:
+            lat, lng = ctx_latitude, ctx_longitude
 
         try:
             with Session(sync_db.engine) as db:
                 farmer = db.execute(
                     select(Farmer).where(Farmer.phone_number == phone)
                 ).scalar_one_or_none()
+                registered = farmer is not None and farmer.is_active
 
-                if farmer:
-                    farmer.is_active = True
-                    farmer.name = name
-                    farmer.district = district
-                    if village is not None:
-                        farmer.village = village
-                    if preferred_language:
-                        farmer.preferred_language = preferred_language
-                    farmer.crop_profile = {
-                        "crops": [crop_type],
-                        "area_ha": area_ha,
-                    }
-                else:
-                    farmer = Farmer(
-                        phone_number=phone,
-                        name=name,
-                        district=district,
-                        village=village,
-                        preferred_language=preferred_language or "ur",
-                        crop_profile={"crops": [crop_type], "area_ha": area_ha},
-                        is_active=True,
-                    )
+                if not registered and not (change.name and change.district and change.crop_type):
+                    return "Cannot save yet: name, district, and crop_type are required."
+
+                field = None
+                if farmer is None:
+                    farmer = Farmer(phone_number=phone, preferred_language="ur", is_active=True)
                     db.add(farmer)
-                    db.flush()
+                elif registered:
+                    field = db.execute(
+                        select(Field)
+                        .where(Field.farmer_phone == phone, Field.is_active == True)
+                        .order_by(Field.created_at.desc())
+                    ).scalars().first()
+                # A deactivated farmer onboards again: the old fields stay closed.
+                farmer.is_active = True
 
-                field = db.execute(
-                    select(Field)
-                    .where(Field.farmer_phone == phone, Field.is_active == True)
-                    .order_by(Field.created_at.desc())
-                ).scalars().first()
+                for attr in ("name", "district", "village", "preferred_language"):
+                    value = getattr(change, attr)
+                    if value is not None:
+                        setattr(farmer, attr, value)
 
-                if field:
-                    field.crop_type = crop_type
-                    if area_ha is not None:
-                        field.area_ha = area_ha
-                    if soil_type is not None:
-                        field.soil_type = soil_type
-                    if irrigation_method is not None:
-                        field.irrigation_method = irrigation_method
-                    if lat is not None:
-                        field.latitude = lat
-                    if lng is not None:
-                        field.longitude = lng
-                else:
+                # Merge, so changing the crop keeps the area and the other way round.
+                old = farmer.crop_profile or {}
+                crops = [change.crop_type] if change.crop_type else list(old.get("crops") or [])
+                area = change.area_ha if change.area_ha is not None else old.get("area_ha")
+                farmer.crop_profile = {"crops": crops, "area_ha": area}
+
+                if field is None:
                     field = Field(
                         farmer_phone=phone,
                         name="Main Field",
-                        crop_type=crop_type,
-                        area_ha=area_ha,
-                        soil_type=soil_type,
-                        irrigation_method=irrigation_method,
-                        latitude=lat,
-                        longitude=lng,
+                        crop_type=crops[0] if crops else "other",
                         is_active=True,
                     )
                     db.add(field)
+                if change.crop_type:
+                    field.crop_type = change.crop_type
+                for attr in ("area_ha", "soil_type", "irrigation_method"):
+                    value = getattr(change, attr)
+                    if value is not None:
+                        setattr(field, attr, value)
+                if lat is not None and lng is not None:
+                    field.latitude, field.longitude = lat, lng
 
                 db.commit()
+                saved_name = farmer.name
 
             if lat is not None and lng is not None:
                 _clear_pending_location(phone)
 
-            logger.info(f"Profile saved for {phone}: name={name} crop={crop_type}")
-            return f"Profile saved for {name}."
+            logger.info(f"Profile saved for {phone}")
+            return f"Profile saved for {saved_name}."
         except Exception as exc:
             logger.error(f"Profile save failed for {phone}: {exc}")
             return "Could not save the profile right now. Please try again."
@@ -496,6 +565,10 @@ def _build_tools(
         lng = longitude if longitude is not None else ctx_longitude
         if lat is None or lng is None:
             return "No location values were provided."
+        try:
+            LocationChange(latitude=lat, longitude=lng)
+        except ValidationError as exc:
+            return f"Cannot save the location: {_explain(exc)}. Nothing was changed."
 
         try:
             with Session(sync_db.engine) as db:
@@ -594,6 +667,10 @@ ONBOARDING (only when NOT REGISTERED)
 - Once you have the required three, call save_farmer_profile. Then welcome the farmer and invite a crop photo or question.
 - If the farmer shares a live location, call save_field_location after registration, or pass it when saving the profile.
 - If you save the profile during this turn, treat the farmer as registered for the rest of the turn.
+
+PROFILE CHANGES (when REGISTERED)
+- If the farmer tells you a detail has changed, call save_farmer_profile with only that detail. The other details are kept.
+- Crops must be one of: wheat, cotton, rice, sugarcane, maize, other. Map local names yourself (for example gandum is wheat, kapas is cotton) and use "other" for anything else.
 
 ADVISORY STYLE
 - Reply in Urdu first, then English, unless the farmer clearly prefers English.

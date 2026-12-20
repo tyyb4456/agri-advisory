@@ -4,8 +4,9 @@ process_advisory_request now handles web advisories only. The same rules for
 WhatsApp messages, including the apology, are in test_message_flow.py.
 """
 
+import base64
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -23,6 +24,7 @@ from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.services import advisory_agent
 from app.tasks import advisory_tasks
+from fakes import image_bytes
 
 PHONE = "+923001234567"
 PHOTO = "cGhvdG8="
@@ -223,7 +225,7 @@ def test_finished_advisory_is_not_processed_again(use_llm, make_advisory, sent, 
 
 
 def test_returning_to_pending_protects_row_from_cleanup(engine, make_advisory, load):
-    old = datetime.utcnow() - timedelta(minutes=10)
+    old = datetime.now(UTC) - timedelta(minutes=10)
     advisory_id = make_advisory(status=AdvisoryStatus.processing, updated_at=old)
 
     advisory_tasks._set_pending_for_retry(advisory_id)
@@ -257,7 +259,9 @@ def test_unreadable_photo_asks_farmer_to_resend(engine, use_llm):
         ModelInvalidRequestError("bad image"),
         AIMessage(content="Please resend the photo."),
     )
-    reply = advisory_agent.run_agent_turn(PHONE, image_b64=PHOTO)
+    # A real photo: anything else is refused before the model sees it.
+    photo = base64.b64encode(image_bytes("JPEG")).decode()
+    reply = advisory_agent.run_agent_turn(PHONE, image_b64=photo)
 
     assert reply == "Please resend the photo."
     assert "resend" in llm.calls[-1][-1].content

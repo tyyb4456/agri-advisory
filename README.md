@@ -324,6 +324,8 @@ All routes are prefixed with `/api/v1`. Interactive docs: `http://localhost:8000
 
 **Portal** endpoints have no login and return 404 unless `FARMER_PORTAL_ENABLED=true`.
 
+Phone numbers may be sent in any common form (`+92 300-123 4567`, `03001234567`) and are stored as E.164 (`+923001234567`). Times are returned in UTC with their zone. Bad input gets a 4xx answer, never a 500.
+
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
 | `POST` | `/auth/register` | Admin | Register a new user |
@@ -332,11 +334,11 @@ All routes are prefixed with `/api/v1`. Interactive docs: `http://localhost:8000
 | `POST` | `/farmers/` | Portal | Register a farmer |
 | `GET` | `/farmers/check` | Portal | Check if a phone number is registered |
 | `GET` | `/farmers/{phone}` | Extension Worker | Get farmer by phone number |
-| `DELETE` | `/farmers/{phone}` | Extension Worker | Deactivate a farmer |
+| `DELETE` | `/farmers/{phone}` | Admin | Deactivate a farmer and close their fields (history is kept; they may register again) |
 | `POST` | `/fields/` | Portal | Register a field |
 | `GET` | `/fields/farmer/{phone}` | Extension Worker | List fields for a farmer |
 | `GET` | `/dashboard/stats` | Extension Worker | Summary stat cards |
-| `GET` | `/dashboard/farmers` | Extension Worker | All farmers (health is always `unknown`) |
+| `GET` | `/dashboard/farmers` | Extension Worker | Active farmers, paginated with `limit`/`offset` (health is always `unknown`) |
 | `GET` | `/dashboard/farmers/{phone}` | Extension Worker | Farmer detail + advisories |
 | `GET` | `/dashboard/field-health` | Extension Worker | Map data for all fields (health is always `unknown`) |
 | `GET` | `/dashboard/advisories/recent` | Extension Worker | Recent advisory feed |

@@ -5,7 +5,7 @@ order), M11 (processing_started_at), the cleanup apology and M5 (send results).
 """
 
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from langchain_core.exceptions import ModelAPIError, ModelAuthenticationError
@@ -63,7 +63,7 @@ def statuses(*items):
 
 class Clock:
     def __init__(self):
-        self.now = datetime.utcnow()
+        self.now = datetime.now(UTC)
 
     def advance(self, seconds):
         self.now += timedelta(seconds=seconds)
@@ -160,7 +160,7 @@ def add_message(engine):
     """Insert a message row directly, as if it had arrived earlier."""
 
     def _add(status=MessageStatus.queued, age=timedelta(0), started=None, **values):
-        when = datetime.utcnow() - age
+        when = datetime.now(UTC) - age
         with Session(engine) as db:
             row = WhatsAppMessage(
                 message_id=values.pop("message_id", f"wamid.{time.time_ns()}"),
@@ -170,7 +170,7 @@ def add_message(engine):
                 sent_at=when,
                 status=status,
                 processing_started_at=(
-                    datetime.utcnow() - started if started is not None else None
+                    datetime.now(UTC) - started if started is not None else None
                 ),
                 created_at=when,
                 updated_at=when,
@@ -597,7 +597,7 @@ def test_message_waiting_for_its_retry_is_not_woken_early(
 ):
     add_message(
         age=timedelta(minutes=11),
-        next_attempt_at=datetime.utcnow() + timedelta(minutes=1),
+        next_attempt_at=datetime.now(UTC) + timedelta(minutes=1),
     )
     cleanup()
     assert queue.jobs == []
@@ -619,7 +619,7 @@ def test_a_stuck_message_does_not_get_a_second_worker(
 @pytest.fixture
 def add_web_row(engine, farmer):
     def _add(status, age, started=None, channel="web"):
-        when = datetime.utcnow() - age
+        when = datetime.now(UTC) - age
         with Session(engine) as db:
             row = AdvisoryRequest(
                 farmer_phone=PHONE,
@@ -630,7 +630,7 @@ def add_web_row(engine, farmer):
                 created_at=when,
                 updated_at=when,
                 processing_started_at=(
-                    datetime.utcnow() - started if started is not None else None
+                    datetime.now(UTC) - started if started is not None else None
                 ),
             )
             db.add(row)
@@ -657,11 +657,11 @@ def test_web_row_processing_too_long_is_failed(add_web_row, advisories, outbox):
 
 def test_claiming_a_web_row_records_when_it_started(add_web_row, engine):
     advisory_id = add_web_row(AdvisoryStatus.pending, timedelta(hours=1))
-    assert advisory_tasks._claim_advisory(advisory_id) is True
+    assert advisory_tasks._claim_advisory(advisory_id) is not None
     with Session(engine) as db:
         started = db.get(AdvisoryRequest, advisory_id).processing_started_at
     assert started is not None
-    assert datetime.utcnow() - started < timedelta(minutes=1)
+    assert datetime.now(UTC) - started < timedelta(minutes=1)
 
 
 def test_whatsapp_advisories_are_left_to_the_message_queue(

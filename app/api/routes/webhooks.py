@@ -19,6 +19,7 @@ import hmac
 import json
 import logging
 from fastapi import APIRouter, Request, Depends, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +33,9 @@ from app.tasks.advisory_tasks import process_farmer_messages
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
+# Meta's challenge is a short number; anything long is not from Meta.
+MAX_CHALLENGE_LENGTH = 100
+
 
 # ── WhatsApp webhook verification (GET) ───────────────────────
 @router.get("/webhook")
@@ -42,16 +46,18 @@ async def verify_whatsapp_webhook(
 ):
     """
     Meta calls this GET when you register the webhook URL.
-    Must echo hub.challenge to prove server ownership.
+    Must echo hub.challenge, as plain text, to prove server ownership.
     """
     expected = settings.WHATSAPP_VERIFY_TOKEN
-    if (
+    if not (
         hub_mode == "subscribe"
         and expected   # a blank setting must never match a blank token
         and hmac.compare_digest((hub_verify_token or "").encode(), expected.encode())
     ):
-        return int(hub_challenge)
-    raise HTTPException(status_code=403, detail="Verification failed")
+        raise HTTPException(status_code=403, detail="Verification failed")
+    if not hub_challenge or len(hub_challenge) > MAX_CHALLENGE_LENGTH:
+        raise HTTPException(status_code=400, detail="Missing or invalid hub.challenge")
+    return PlainTextResponse(hub_challenge)
 
 
 def _has_valid_signature(body: bytes, header: str | None) -> bool:

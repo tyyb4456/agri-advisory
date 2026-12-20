@@ -1,8 +1,12 @@
-"""C4: the old health scores were invented, so nothing may show or use them."""
+"""C4: the old health scores were invented, so nothing may show or use them.
+
+Phase 4 dropped the score columns. The API keeps the response fields, as null
+or "unknown", because the frontends read them.
+"""
 
 import json
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy.orm import Session
@@ -15,7 +19,6 @@ from app.services import advisory_agent
 
 PHONE = "+923001234567"
 OLD_SCORE = 0.2345
-OLD_DATE = datetime(2021, 3, 4)
 WEATHER = {
     "temperature_c": 39.0,
     "humidity_pct": 25.0,
@@ -28,7 +31,7 @@ WEATHER = {
 
 @pytest.fixture
 def field_id(engine):
-    """A farmer whose field still has an old score in the database."""
+    """A farmer with one located field."""
     with Session(engine) as db:
         db.add(Farmer(phone_number=PHONE, name="Test Farmer"))
         db.flush()
@@ -38,8 +41,6 @@ def field_id(engine):
             crop_type="wheat",
             latitude=31.5,
             longitude=74.3,
-            ndvi_score=OLD_SCORE,
-            ndvi_updated_at=OLD_DATE,
         )
         db.add(field)
         db.commit()
@@ -123,7 +124,7 @@ def test_farmer_detail_and_map_have_no_scores(get):
 
 def test_map_is_sorted_by_newest_field_not_by_score(get, engine):
     with Session(engine) as db:
-        for name, year, score in (("Old", 2020, 0.1), ("New", 2099, 0.9)):
+        for name, year in (("Old", 2020), ("New", 2099)):
             db.add(
                 Field(
                     farmer_phone=PHONE,
@@ -131,8 +132,7 @@ def test_map_is_sorted_by_newest_field_not_by_score(get, engine):
                     crop_type="wheat",
                     latitude=31.5,
                     longitude=74.3,
-                    ndvi_score=score,
-                    created_at=datetime(year, 1, 1),
+                    created_at=datetime(year, 1, 1, tzinfo=UTC),
                 )
             )
         db.commit()
@@ -184,9 +184,18 @@ def test_weather_tool_returns_only_weather_and_crop(tools):
 
 
 def test_weather_tool_does_not_change_the_field(tools, engine, field_id):
+    def snapshot():
+        with Session(engine) as db:
+            field = db.get(Field, uuid.UUID(field_id))
+            return {c.name: getattr(field, c.name) for c in Field.__table__.columns}
+
+    before = snapshot()
     weather_tool(tools).invoke({})
-    with Session(engine) as db:
-        assert db.get(Field, uuid.UUID(field_id)).ndvi_score == OLD_SCORE
+    assert snapshot() == before
+
+
+def test_the_score_columns_are_gone():
+    assert not {"ndvi_score", "ndvi_updated_at"} & set(Field.__table__.columns.keys())
 
 
 def test_profile_tool_does_not_return_the_score(tools):

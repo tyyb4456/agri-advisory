@@ -3,25 +3,28 @@
 import uuid
 from datetime import datetime
 from typing import Optional
-from pydantic import BaseModel, field_validator
+
+from pydantic import BaseModel, model_validator
+
+from app.schemas.types import AreaHa, Crop, Latitude, Longitude, Name, Phone, ShortText
+
 
 class FieldCreate(BaseModel):
-    farmer_phone: str
-    name: str
-    crop_type: str
-    area_ha: Optional[float] = None
-    latitude: Optional[float] = None
-    longitude: Optional[float] = None
-    soil_type: Optional[str] = None
-    irrigation_method: Optional[str] = None
+    farmer_phone: Phone
+    name: Name
+    crop_type: Crop
+    area_ha: Optional[AreaHa] = None
+    latitude: Optional[Latitude] = None
+    longitude: Optional[Longitude] = None
+    soil_type: Optional[ShortText] = None
+    irrigation_method: Optional[ShortText] = None
 
-    @field_validator("crop_type")
-    @classmethod
-    def crop_must_be_known(cls, v):
-        allowed = {"wheat", "cotton", "rice", "sugarcane", "maize", "other"}
-        if v.lower() not in allowed:
-            raise ValueError(f"crop_type must be one of: {allowed}")
-        return v.lower()
+    @model_validator(mode="after")
+    def location_needs_both_values(self):
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("Give both latitude and longitude, or neither")
+        return self
+
 
 class FieldResponse(BaseModel):
     id: uuid.UUID
@@ -33,15 +36,10 @@ class FieldResponse(BaseModel):
     longitude: Optional[float]
     soil_type: Optional[str]
     irrigation_method: Optional[str]
-    ndvi_score: Optional[float] = None
-    ndvi_updated_at: Optional[datetime] = None
+    # Field health is not measured. The names stay for the frontends.
+    ndvi_score: None = None
+    ndvi_updated_at: None = None
     is_active: bool
     created_at: datetime
 
     model_config = {"from_attributes": True}
-
-    @field_validator("ndvi_score", "ndvi_updated_at", mode="before")
-    @classmethod
-    def never_return_old_scores(cls, v):
-        """Stored scores were guesses. The names stay for the frontends."""
-        return None

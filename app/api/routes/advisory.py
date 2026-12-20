@@ -15,8 +15,8 @@ FARMER_PORTAL_ENABLED is set.
 
 import uuid
 import logging
-from datetime import datetime, timedelta
-from typing import Optional
+from datetime import timedelta
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -27,7 +27,9 @@ from app.core.rate_limit import RateLimit
 from app.api.queueing import queue_web_advisory
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
+from app.core.time import utcnow
 from app.schemas.advisory import AdvisoryHistoryItem, AdvisoryDetail, AdvisoryCreate
+from app.schemas.types import MAX_PAGE, Phone
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -44,11 +46,11 @@ _farmer_write_limit = RateLimit(times=5,  seconds=60)   # 5 submissions/min per 
     dependencies=[Depends(require_farmer_portal)],
 )
 async def get_farmer_advisory_history(
-    farmer_phone: str,
+    farmer_phone: Phone,
     request: Request,
     db: AsyncSession = Depends(get_db),
     _=Depends(_farmer_read_limit),
-    limit: int = Query(default=20, le=50),
+    limit: int = Query(default=20, ge=1, le=50),
     offset: int = Query(default=0, ge=0),
 ):
     """
@@ -57,8 +59,7 @@ async def get_farmer_advisory_history(
 
     No auth required — farmer_phone is the identifier.
     Rate-limited to prevent enumeration.
-    Deliberately excludes response_text (can be long) and image_b64 (can be huge)
-    from the list view — those are in the detail endpoint.
+    Deliberately excludes response_text (can be long) and never loads the photo.
     """
     # Confirm farmer exists before returning any data
     farmer = await db.scalar(
@@ -76,12 +77,11 @@ async def get_farmer_advisory_history(
             AdvisoryRequest.query_text,
             AdvisoryRequest.status,
             AdvisoryRequest.channel,
-            AdvisoryRequest.image_url,
-            AdvisoryRequest.image_b64,
+            AdvisoryRequest.has_image,
             AdvisoryRequest.created_at,
         )
         .where(AdvisoryRequest.farmer_phone == farmer_phone)
-        .order_by(desc(AdvisoryRequest.created_at))
+        .order_by(desc(AdvisoryRequest.created_at), desc(AdvisoryRequest.id))
         .limit(limit)
         .offset(offset)
     )
@@ -93,7 +93,7 @@ async def get_farmer_advisory_history(
             query_text=row.query_text,
             status=row.status,
             channel=row.channel,
-            has_image=bool(row.image_url or row.image_b64),
+            has_image=row.has_image,
             created_at=row.created_at,
         )
         for row in rows
@@ -107,8 +107,8 @@ async def get_farmer_advisory_history(
     dependencies=[Depends(require_farmer_portal)],
 )
 async def get_advisory_detail(
-    farmer_phone: str,
-    advisory_id: str,
+    farmer_phone: Phone,
+    advisory_id: uuid.UUID,
     request: Request,
     db: AsyncSession = Depends(get_db),
     _=Depends(_farmer_read_limit),
@@ -117,10 +117,6 @@ async def get_advisory_detail(
     Full advisory detail including the AI response text.
     Scoped to the farmer — can only retrieve their own advisories.
     """
-    try:
-        rid = uuid.UUID(advisory_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid advisory ID")
 
     # Scope to this farmer — prevents one farmer reading another's advisory
     result = await db.execute(
@@ -130,13 +126,12 @@ async def get_advisory_detail(
             AdvisoryRequest.response_text,
             AdvisoryRequest.status,
             AdvisoryRequest.channel,
-            AdvisoryRequest.image_url,
-            AdvisoryRequest.image_b64,
+            AdvisoryRequest.has_image,
             AdvisoryRequest.created_at,
             AdvisoryRequest.updated_at,
         )
         .where(
-            AdvisoryRequest.id == rid,
+            AdvisoryRequest.id == advisory_id,
             AdvisoryRequest.farmer_phone == farmer_phone,
         )
     )
@@ -150,7 +145,7 @@ async def get_advisory_detail(
         response_text=row.response_text,
         status=row.status,
         channel=row.channel,
-        has_image=bool(row.image_url or row.image_b64),
+        has_image=row.has_image,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -180,22 +175,19 @@ async def submit_advisory(
     if not farmer:
         raise HTTPException(status_code=404, detail="Farmer not found")
 
-    if not payload.query_text.strip():
-        raise HTTPException(status_code=422, detail="Query text cannot be empty")
-
     advisory = AdvisoryRequest(
         farmer_phone=payload.farmer_phone,
-        query_text=payload.query_text.strip(),
+        query_text=payload.query_text,
+        has_image=False,
         channel="web",
         status=AdvisoryStatus.pending,
     )
     db.add(advisory)
     await db.commit()
-    await db.refresh(advisory)
 
     await queue_web_advisory(advisory, db)
 
-    logger.info(f"Text advisory queued: {advisory.id} for {payload.farmer_phone}")
+    logger.info(f"Text advisory queued: {advisory.id}")
 
     return {
         "id":      str(advisory.id),
@@ -207,7 +199,7 @@ async def submit_advisory(
 # ── 4. Poll advisory status ───────────────────────────────────
 @router.get("/status/{advisory_id}", dependencies=[Depends(require_farmer_portal)])
 async def get_advisory_status(
-    advisory_id: str,
+    advisory_id: uuid.UUID,
     request: Request,
     db: AsyncSession = Depends(get_db),
     _=Depends(_farmer_read_limit),
@@ -217,10 +209,6 @@ async def get_advisory_status(
     Returns status + response_text once completed.
     Does NOT require farmer_phone — UUID is unguessable enough for polling.
     """
-    try:
-        rid = uuid.UUID(advisory_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid advisory ID")
 
     result = await db.execute(
         select(
@@ -229,7 +217,7 @@ async def get_advisory_status(
             AdvisoryRequest.response_text,
             AdvisoryRequest.updated_at,
         )
-        .where(AdvisoryRequest.id == rid)
+        .where(AdvisoryRequest.id == advisory_id)
     )
     row = result.one_or_none()
     if not row:
@@ -247,17 +235,17 @@ async def get_advisory_status(
 @router.get("/", dependencies=[Depends(require_extension_worker)])
 async def list_all_advisories(
     db: AsyncSession = Depends(get_db),
-    status: Optional[str] = Query(default=None),
-    channel: Optional[str] = Query(default=None),
-    days: int = Query(default=7, le=90),
-    limit: int = Query(default=50, le=200),
+    status: Optional[AdvisoryStatus] = Query(default=None),
+    channel: Optional[Literal["web", "whatsapp"]] = Query(default=None),
+    days: int = Query(default=7, ge=1, le=90),
+    limit: int = Query(default=50, ge=1, le=MAX_PAGE),
     offset: int = Query(default=0, ge=0),
 ):
     """
     Extension worker view — filterable list of all advisories across all farmers.
     Supports filtering by status, channel, and time window.
     """
-    since = datetime.utcnow() - timedelta(days=days)
+    since = utcnow() - timedelta(days=days)
 
     query = (
         select(
@@ -267,29 +255,20 @@ async def list_all_advisories(
             AdvisoryRequest.status,
             AdvisoryRequest.channel,
             AdvisoryRequest.created_at,
-            AdvisoryRequest.image_url,
-            AdvisoryRequest.image_b64,
+            AdvisoryRequest.has_image,
         )
         .join(Farmer, AdvisoryRequest.farmer_phone == Farmer.phone_number)
         .where(
             AdvisoryRequest.created_at >= since,
             Farmer.is_active == True,
         )
-        .order_by(desc(AdvisoryRequest.created_at))
+        .order_by(desc(AdvisoryRequest.created_at), desc(AdvisoryRequest.id))
         .limit(limit)
         .offset(offset)
     )
 
     if status:
-        try:
-            query = query.where(
-                AdvisoryRequest.status == AdvisoryStatus(status)
-            )
-        except ValueError:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Invalid status. Must be one of: {[s.value for s in AdvisoryStatus]}",
-            )
+        query = query.where(AdvisoryRequest.status == status)
 
     if channel:
         query = query.where(AdvisoryRequest.channel == channel)
@@ -307,9 +286,7 @@ async def list_all_advisories(
         )
     )
     if status:
-        count_query = count_query.where(
-            AdvisoryRequest.status == AdvisoryStatus(status)
-        )
+        count_query = count_query.where(AdvisoryRequest.status == status)
     if channel:
         count_query = count_query.where(AdvisoryRequest.channel == channel)
 
@@ -326,7 +303,7 @@ async def list_all_advisories(
                 "query":        r.query_text,
                 "status":       r.status,
                 "channel":      r.channel,
-                "has_image":    bool(r.image_url or r.image_b64),
+                "has_image":    r.has_image,
                 "created_at":   r.created_at.isoformat(),
             }
             for r in rows

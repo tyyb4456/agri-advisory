@@ -145,3 +145,58 @@ class FakeQueue:
                 clock.advance(countdown)
             task.apply(args=args, kwargs=kwargs)
         raise AssertionError("jobs kept coming: a loop?")
+
+
+# ── Phase 4 helpers ───────────────────────────────────────────
+
+def image_bytes(fmt="JPEG", size=(200, 200)) -> bytes:
+    """A real image in the given Pillow format."""
+    import io
+
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", size, (40, 160, 60)).save(buffer, format=fmt)
+    return buffer.getvalue()
+
+
+def login_headers(engine, role, email=None) -> dict:
+    """Add a user with this role and return the headers of a logged-in request."""
+    from sqlalchemy.orm import Session
+
+    from app.core.security import create_access_token
+    from app.models.user import User
+
+    with Session(engine) as db:
+        user = User(
+            email=email or f"{role.value}@example.com",
+            hashed_password="unused",
+            role=role,
+        )
+        db.add(user)
+        db.commit()
+        token = create_access_token({"sub": str(user.id), "role": role})
+    return {"Authorization": f"Bearer {token}"}
+
+
+class SqlLog:
+    """Records every SQL statement any engine runs while it is open."""
+
+    def __init__(self):
+        self.statements = []
+
+    def _record(self, conn, cursor, statement, parameters, context, executemany):
+        self.statements.append(statement)
+
+    def __enter__(self):
+        from sqlalchemy import event
+        from sqlalchemy.engine import Engine
+
+        event.listen(Engine, "before_cursor_execute", self._record)
+        return self
+
+    def __exit__(self, *exc):
+        from sqlalchemy import event
+        from sqlalchemy.engine import Engine
+
+        event.remove(Engine, "before_cursor_execute", self._record)

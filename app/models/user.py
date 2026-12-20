@@ -1,9 +1,12 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import String, DateTime, Boolean, Enum as SAEnum
+from sqlalchemy import Boolean, CheckConstraint, Enum as SAEnum, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
+from app.core.time import utcnow
 from app.models import Base
+from app.models.types import UTCDateTime
+from app.schemas.types import E164_SQL
 import enum
 
 class UserRole(str, enum.Enum):
@@ -20,4 +23,10 @@ class User(Base):
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[UserRole] = mapped_column(SAEnum(UserRole), default=UserRole.farmer)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            f"phone_number ~ '{E164_SQL}'", name="phone_e164"
+        ).ddl_if(dialect="postgresql"),
+    )

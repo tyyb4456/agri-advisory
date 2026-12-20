@@ -2,13 +2,14 @@
 
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import redis as redis_lib
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core import sync_db
 from app.core.config import settings
+from app.core.time import PAKISTAN_TIME, in_pakistan, utcnow  # noqa: F401 (PAKISTAN_TIME for tests)
 from app.services.whatsapp import send_whatsapp_sync
 from app.tasks.celery_app import celery_app
 
@@ -35,7 +36,8 @@ def generate_weekly_farmer_reports(self):
                 select(Farmer.id).where(Farmer.is_active == True)
             ).scalars().all()
 
-        week = datetime.utcnow().strftime("%G-W%V")
+        # The week as farmers count it; the job runs on Sunday in Pakistan.
+        week = in_pakistan(utcnow()).strftime("%G-W%V")
         for farmer_id in farmer_ids:
             send_farmer_report.delay(str(farmer_id), week)
 
@@ -106,7 +108,8 @@ def build_farmer_report(db: Session, farmer) -> str | None:
     from app.models.field import Field
     from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 
-    week_ago = datetime.utcnow() - timedelta(days=7)
+    now = utcnow()
+    week_ago = now - timedelta(days=7)
 
     fields = db.execute(
         select(Field).where(
@@ -115,13 +118,16 @@ def build_farmer_report(db: Session, farmer) -> str | None:
         )
     ).scalars().all()
 
+    # Only the columns the report shows: never the photo.
     advisories = db.execute(
-        select(AdvisoryRequest).where(
+        select(AdvisoryRequest.created_at, AdvisoryRequest.query_text)
+        .where(
             AdvisoryRequest.farmer_phone == farmer.phone_number,
             AdvisoryRequest.created_at >= week_ago,
             AdvisoryRequest.status == AdvisoryStatus.completed,
         )
-    ).scalars().all()
+        .order_by(AdvisoryRequest.created_at)
+    ).all()
 
     # Nothing to report — skip this farmer
     if not fields and not advisories:
@@ -133,7 +139,7 @@ def build_farmer_report(db: Session, farmer) -> str | None:
     lines.append(f"السلام علیکم *{farmer.name}*!")
     lines.append(
         f"آپ کی ہفتہ وار رپورٹ — "
-        f"{datetime.utcnow().strftime('%d %B %Y')}"
+        f"{in_pakistan(now).strftime('%d %B %Y')}"
     )
     lines.append("")
 
@@ -157,7 +163,7 @@ def build_farmer_report(db: Session, farmer) -> str | None:
         )
         # Show last 3 max — WhatsApp has a 4096 char limit
         for adv in advisories[-3:]:
-            date_str = adv.created_at.strftime("%d %b")
+            date_str = in_pakistan(adv.created_at).strftime("%d %b")
             preview  = (adv.query_text or "Photo scan")[:50]
             lines.append(f"  • {date_str}: {preview}...")
     else:

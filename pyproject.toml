@@ -14,6 +14,7 @@ dependencies = [
     "langgraph>=1.2.25",
     "openmeteo-requests>=1.7.6",
     "passlib[bcrypt]>=1.9.6",
+    "pillow>=13.0.0",
     "psycopg2-binary>=2.9.13",
     "pydantic-settings>=2.16.4",
     "pydantic[email]>=2.14.2",
@@ -36,3 +37,5 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# Naive UTC calls are gone (m5); fail if one comes back.
+filterwarnings = ["error:datetime\\.datetime\\.utc:DeprecationWarning"]

@@ -20,3 +20,4 @@ pydantic[email]
 python-multipart
 langchain-google-genai
 bcrypt==4.0.1
+pillow

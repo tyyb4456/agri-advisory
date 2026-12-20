@@ -7,10 +7,12 @@ first-class objects that can be queried independently.
 
 import uuid
 from datetime import datetime
-from sqlalchemy import String, DateTime, Float, Text, ForeignKey, Index, Boolean
+from sqlalchemy import String, Float, Text, ForeignKey, Index, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from app.core.time import utcnow
 from app.models import Base
+from app.models.types import UTCDateTime
 from app.models.farmer import Farmer
 
 
@@ -47,7 +49,7 @@ class Detection(Base):
     treatment_plan: Mapped[dict | None] = mapped_column(JSONB)
 
     channel: Mapped[str] = mapped_column(String(20), default="web")  # web | whatsapp
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
     # Relationships
     farmer: Mapped["Farmer"] = relationship("Farmer", foreign_keys=[farmer_phone])  # noqa: F821

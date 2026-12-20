@@ -3,11 +3,13 @@
 import asyncio
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 import httpx
 
 from app.core.config import settings
+from app.core.time import utcnow
+from app.schemas.types import normalize_phone
 
 logger = logging.getLogger(__name__)
 
@@ -138,9 +140,9 @@ def _webhook_values(payload) -> list[dict]:
 
 def _sent_at(msg: dict) -> datetime:
     try:
-        return datetime.utcfromtimestamp(int(msg.get("timestamp")))
+        return datetime.fromtimestamp(int(msg.get("timestamp")), UTC)
     except (TypeError, ValueError, OverflowError, OSError):
-        return datetime.utcnow()
+        return utcnow()
 
 
 def extract_messages(payload) -> list[dict]:
@@ -170,7 +172,13 @@ def extract_messages(payload) -> list[dict]:
             if not message_id or not sender:
                 logger.warning("WhatsApp message without an id or sender, skipped")
                 continue
-            found.append(_normalise(msg, str(message_id), "+" + str(sender).lstrip("+")))
+            try:
+                # Meta sends digits only; this gives the same +digits as before.
+                phone = normalize_phone(str(sender))
+            except ValueError:
+                logger.warning(f"WhatsApp message {message_id} from an invalid number, skipped")
+                continue
+            found.append(_normalise(msg, str(message_id)[:100], phone))
     return found
 
 
@@ -205,11 +213,15 @@ def _normalise(msg: dict, message_id: str, from_number: str) -> dict:
     elif meta_type == "location":
         location = msg.get("location") or {}
         try:
-            item["latitude"] = float(location["latitude"])
-            item["longitude"] = float(location["longitude"])
-            item["kind"] = "location"
+            latitude = float(location["latitude"])
+            longitude = float(location["longitude"])
         except (KeyError, TypeError, ValueError):
-            item["latitude"] = item["longitude"] = None
+            latitude = longitude = None
+        # Out of range is as unusable as missing; the database refuses it too.
+        if latitude is not None and -90 <= latitude <= 90 and -180 <= longitude <= 180:
+            item["latitude"], item["longitude"] = latitude, longitude
+            item["kind"] = "location"
+
 
     if item["kind"] == "unsupported":
         logger.info(f"Unsupported WhatsApp message '{meta_type}' from {from_number}")

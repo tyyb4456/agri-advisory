@@ -13,17 +13,19 @@ Two remaining issues fixed from the logs:
 """
 
 import json
-from datetime import datetime, timedelta
+from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, desc, and_
+from sqlalchemy import select, func, desc
 import redis.asyncio as aioredis
 
 from app.core.dependencies import get_db, get_redis, require_extension_worker
 from app.models.farmer import Farmer
 from app.models.field import Field
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
+from app.core.time import utcnow
+from app.schemas.types import MAX_PAGE, Phone
 
 router = APIRouter()
 
@@ -51,7 +53,7 @@ async def get_dashboard_stats(
     if cached:
         return json.loads(cached)
 
-    week_ago = datetime.utcnow() - timedelta(days=7)
+    week_ago = utcnow() - timedelta(days=7)
 
     # Single aggregation query for farmer/field metrics
     stats = await db.execute(
@@ -88,14 +90,33 @@ async def get_dashboard_stats(
     return result
 
 
-# ── 2. Farmer list — 2 queries total, no blobs ───────────────
+# ── 2. Farmer list — one query, no blobs, paginated ──────────
 @router.get("/farmers")
 async def get_farmers_overview(
     db: AsyncSession = Depends(get_db),
     _=Depends(require_extension_worker),
+    limit: int = Query(default=50, ge=1, le=MAX_PAGE),
+    offset: int = Query(default=0, ge=0),
 ):
-    week_ago = datetime.utcnow() - timedelta(days=7)
+    week_ago = utcnow() - timedelta(days=7)
 
+    # Counted per phone in subqueries and joined, so neither count multiplies
+    # the other and no list of phones is sent back to the database.
+    field_counts = (
+        select(Field.farmer_phone, func.count(Field.id).label("total_fields"))
+        .where(Field.is_active == True)
+        .group_by(Field.farmer_phone)
+        .subquery()
+    )
+    advisory_counts = (
+        select(
+            AdvisoryRequest.farmer_phone,
+            func.count(AdvisoryRequest.id).label("advisories_this_week"),
+        )
+        .where(AdvisoryRequest.created_at >= week_ago)
+        .group_by(AdvisoryRequest.farmer_phone)
+        .subquery()
+    )
     farmer_rows = await db.execute(
         select(
             Farmer.id,
@@ -105,35 +126,18 @@ async def get_farmers_overview(
             Farmer.village,
             Farmer.preferred_language,
             Farmer.created_at,
-            func.count(Field.id).filter(Field.is_active == True).label("total_fields"),
+            func.coalesce(field_counts.c.total_fields, 0).label("total_fields"),
+            func.coalesce(advisory_counts.c.advisories_this_week, 0).label(
+                "advisories_this_week"
+            ),
         )
-        .outerjoin(Field, Field.farmer_phone == Farmer.phone_number)
+        .outerjoin(field_counts, field_counts.c.farmer_phone == Farmer.phone_number)
+        .outerjoin(advisory_counts, advisory_counts.c.farmer_phone == Farmer.phone_number)
         .where(Farmer.is_active == True)
-        .group_by(
-            Farmer.id, Farmer.name, Farmer.phone_number,
-            Farmer.district, Farmer.village,
-            Farmer.preferred_language, Farmer.created_at,
-        )
-        .order_by(Farmer.created_at.desc())
+        .order_by(Farmer.created_at.desc(), Farmer.id)
+        .limit(limit)
+        .offset(offset)
     )
-    farmers = farmer_rows.all()
-
-    if not farmers:
-        return []
-
-    farmer_phones = [f.phone_number for f in farmers]
-    advisory_rows = await db.execute(
-        select(
-            AdvisoryRequest.farmer_phone,
-            func.count(AdvisoryRequest.id).label("count"),
-        )
-        .where(
-            AdvisoryRequest.farmer_phone.in_(farmer_phones),
-            AdvisoryRequest.created_at >= week_ago,
-        )
-        .group_by(AdvisoryRequest.farmer_phone)
-    )
-    advisory_counts = {row.farmer_phone: row.count for row in advisory_rows.all()}
 
     return [
         {
@@ -143,20 +147,20 @@ async def get_farmers_overview(
             "district":             f.district,
             "village":              f.village,
             "preferred_language":   f.preferred_language,
-            "total_fields":         f.total_fields or 0,
+            "total_fields":         f.total_fields,
             "avg_ndvi":             None,
             "health_status":        "unknown",
-            "advisories_this_week": advisory_counts.get(f.phone_number, 0),
+            "advisories_this_week": f.advisories_this_week,
             "joined":               f.created_at.isoformat(),
         }
-        for f in farmers
+        for f in farmer_rows.all()
     ]
 
 
 # ── 3. Single farmer detail ───────────────────────────────────
 @router.get("/farmers/{phone_number}")
 async def get_farmer_detail(
-    phone_number: str,
+    phone_number: Phone,
     db: AsyncSession = Depends(get_db),
     _=Depends(require_extension_worker),
 ):
@@ -272,7 +276,7 @@ async def get_field_health_map(
 # ── 5. Recent advisories — explicit columns, no image_b64 ────
 @router.get("/advisories/recent")
 async def get_recent_advisories(
-    limit: int = 20,
+    limit: int = Query(default=20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
     _=Depends(require_extension_worker),
 ):
@@ -290,7 +294,7 @@ async def get_recent_advisories(
         .join(Farmer, AdvisoryRequest.farmer_phone == Farmer.phone_number)
         .where(Farmer.is_active == True)
         .order_by(desc(AdvisoryRequest.created_at))
-        .limit(min(limit, 100))
+        .limit(limit)
     )
     advisories = result.all()
 
