@@ -18,6 +18,7 @@ GOOD_PASSWORD = "a-long-password"
 # Everything else must ask for a login. Add to this list only on purpose.
 PUBLIC = {
     ("GET", "/health"),
+    ("GET", "/ready"),   # only "ready" or "not ready", see test_ready.py
     ("POST", "/api/v1/auth/login"),
     ("GET", "/api/v1/webhooks/webhook"),
     ("POST", "/api/v1/webhooks/webhook"),

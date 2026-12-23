@@ -214,13 +214,28 @@ def test_old_downgrades_name_what_they_drop():
     assert "drop_constraint(None" not in source
 
 
+def test_a_database_password_may_contain_percent_signs():
+    """A special character in a URL is written like %40. Nobody listens on port 1."""
+    url = "postgresql+asyncpg://test:p%40ss@127.0.0.1:1/test"
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "current"],
+        cwd=ROOT, env={**os.environ, "DATABASE_URL": url}, capture_output=True, text=True,
+    )
+    assert "interpolation" not in result.stderr
+    assert "Connect" in result.stderr or "refused" in result.stderr
+
+
 # ── Every migration on an empty Postgres database ─────────────
 
 POSTGRES_URL = os.environ.get("MIGRATION_TEST_DATABASE_URL", "")
 
 
-@pytest.mark.skipif(not POSTGRES_URL, reason="set MIGRATION_TEST_DATABASE_URL to run")
+@pytest.mark.skipif(
+    not POSTGRES_URL and not os.environ.get("MIGRATION_TEST_REQUIRED"),
+    reason="set MIGRATION_TEST_DATABASE_URL to run",
+)
 def test_every_migration_runs_both_ways_on_an_empty_postgres_database():
+    assert POSTGRES_URL, "MIGRATION_TEST_DATABASE_URL is not set"
     # Never point this at a real database: it drops everything.
     assert "migration_check" in POSTGRES_URL.rsplit("/", 1)[-1]
     env = {**os.environ, "DATABASE_URL": POSTGRES_URL}
@@ -240,3 +255,4 @@ def test_every_migration_runs_both_ways_on_an_empty_postgres_database():
     alembic("upgrade", "head")
     alembic("downgrade", "7c4e2a9b1f30")
     alembic("upgrade", "head")
+    alembic("check")   # the models and the migrations agree

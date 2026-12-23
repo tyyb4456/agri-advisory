@@ -23,3 +23,6 @@ farmer-portal/dist
 celerybeat-schedule
 celerybeat-schedule-shm
 celerybeat-schedule-wal
+*.dump
+.github
+tests

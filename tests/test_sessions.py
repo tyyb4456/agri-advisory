@@ -196,5 +196,5 @@ def test_python_jose_is_gone():
     from pathlib import Path
 
     root = Path(__file__).resolve().parent.parent
-    for name in ("pyproject.toml", "uv.lock", "requirements.txt"):
+    for name in ("pyproject.toml", "uv.lock"):
         assert "python-jose" not in (root / name).read_text(encoding="utf-8")

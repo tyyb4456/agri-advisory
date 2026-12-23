@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime
 from sqlalchemy import Boolean, CheckConstraint, Enum as SAEnum, ForeignKey, Index, String, Text, false
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column
 from app.core.time import utcnow
 from app.models import Base
 from app.models.types import UTCDateTime
@@ -52,13 +52,6 @@ class AdvisoryRequest(Base):
     # Set each time a worker claims the row. The stuck-job cleanup uses this,
     # not updated_at, which does not move when a retry writes the same status.
     processing_started_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
-
-    # Relationship — lets us do advisory.farmer without a separate query
-    farmer: Mapped["Farmer"] = relationship(  # noqa: F821
-        "Farmer",
-        back_populates="advisory_requests",
-        foreign_keys=[farmer_phone],
-    )
 
     __table_args__ = (
         # A farmer's history, newest first.

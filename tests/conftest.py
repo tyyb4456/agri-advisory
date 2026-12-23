@@ -24,6 +24,7 @@ os.environ.update(
     WHATSAPP_VERIFY_TOKEN="test-verify",
     WHATSAPP_APP_SECRET="test-app-secret",
     FARMER_PORTAL_ENABLED="false",
+    SENTRY_DSN="",
     LANGSMITH_TRACING="false",
     LANGCHAIN_TRACING_V2="false",
 )

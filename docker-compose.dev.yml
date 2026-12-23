@@ -1,0 +1,29 @@
+# Development: the code comes from this folder, and Postgres and Redis can be
+# reached from this machine. Use it together with the production file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+
+x-dev: &dev
+  volumes:
+    - .:/app
+  environment:
+    ENVIRONMENT: development
+
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5433:5432"
+
+  redis:
+    ports:
+      - "127.0.0.1:6380:6379"
+
+  migrate: *dev
+
+  api:
+    <<: *dev
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --no-proxy-headers
+
+  # Restart these two by hand after a code change.
+  celery-worker: *dev
+  celery-beat: *dev

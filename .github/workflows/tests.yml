@@ -7,6 +7,19 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked --only-dev
+      - run: uv run --no-sync ruff check .
+
   tests:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -19,3 +32,56 @@ jobs:
           python-version: "3.12"
       - run: uv sync --locked
       - run: uv run --no-sync pytest
+
+  # Every migration up, down and up on an empty Postgres, then a check that the
+  # models have nothing the migrations lack.
+  migrations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: only-for-this-job
+          POSTGRES_DB: migration_check
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      MIGRATION_TEST_DATABASE_URL: postgresql+asyncpg://postgres:only-for-this-job@127.0.0.1:5432/migration_check
+      MIGRATION_TEST_REQUIRED: "1"   # a skipped test is a failure here
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: uv sync --locked
+      - run: uv run --no-sync pytest tests/test_migrations.py
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+      - run: uv export --locked --all-groups --no-emit-project --quiet --output-file locked.txt
+      # CVE-2026-137940 (Pillow 13.0.0): a crash in ImageMath, which this app does
+      # not use, and no fixed version exists. Remove it when Pillow has a fix.
+      - run: uvx pip-audit@2.10.1 --requirement locked.txt --disable-pip --require-hashes --ignore-vuln CVE-2026-137940
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/check_stack.sh

@@ -182,7 +182,9 @@ def names(response):
 
 
 def test_farmer_list_is_paginated_newest_first(client, many, admin):
-    get = lambda query: client.get(f"/api/v1/farmers/{query}", headers=admin)
+    def get(query):
+        return client.get(f"/api/v1/farmers/{query}", headers=admin)
+
     assert names(get("")) == ["F4", "F3", "F2", "F1", "F0"]
     assert names(get("?limit=2")) == ["F4", "F3"]
     assert names(get("?limit=2&offset=2")) == ["F2", "F1"]

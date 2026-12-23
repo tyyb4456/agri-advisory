@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 import httpx
 
 from app.core.config import settings
+from app.core.logs import mask_phone, message_ref
 from app.core.time import utcnow
 from app.schemas.types import normalize_phone
 
@@ -23,8 +24,6 @@ _transport: httpx.AsyncBaseTransport | None = None
 # or a bad token, will fail again.
 TEMPORARY_ERROR_CODES = {1, 2, 4, 80007, 130429, 131000, 131016, 131056}
 
-# Message types the agent can answer.
-SUPPORTED_TYPES = {"text", "image", "location"}
 # Not questions, so they get no reply at all.
 IGNORED_TYPES = {"reaction", "system"}
 
@@ -107,11 +106,11 @@ def send_whatsapp_sync(to: str, text: str) -> SendResult:
         result = SendResult(ok=False, temporary=True, error=f"send crashed: {exc!r}")
 
     if result.ok:
-        logger.info(f"WhatsApp accepted a message to {to}, id {result.message_id}")
+        logger.info(f"WhatsApp accepted a message to {mask_phone(to)}, id {message_ref(result.message_id)}")
     else:
         kind = "temporary" if result.temporary else "permanent"
         logger.warning(
-            f"WhatsApp message to {to} was NOT sent ({kind} error): {result.error}"
+            f"WhatsApp message to {mask_phone(to)} was NOT sent ({kind} error): {result.error}"
         )
     return result
 
@@ -176,7 +175,7 @@ def extract_messages(payload) -> list[dict]:
                 # Meta sends digits only; this gives the same +digits as before.
                 phone = normalize_phone(str(sender))
             except ValueError:
-                logger.warning(f"WhatsApp message {message_id} from an invalid number, skipped")
+                logger.warning(f"WhatsApp message {message_ref(message_id)} from an invalid number, skipped")
                 continue
             found.append(_normalise(msg, str(message_id)[:100], phone))
     return found
@@ -224,7 +223,7 @@ def _normalise(msg: dict, message_id: str, from_number: str) -> dict:
 
 
     if item["kind"] == "unsupported":
-        logger.info(f"Unsupported WhatsApp message '{meta_type}' from {from_number}")
+        logger.info(f"Unsupported WhatsApp message '{meta_type}' from {mask_phone(from_number)}")
     return item
 
 

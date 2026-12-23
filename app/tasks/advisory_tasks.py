@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core import counters, sync_db
 from app.core.config import settings
+from app.core.logs import mask_phone, message_ref
 from app.core.time import utcnow
 from app.services import locks, usage
 from app.services.whatsapp import send_whatsapp_sync
@@ -92,7 +93,7 @@ def process_farmer_messages(phone: str):
         try:
             locks.release(redis_client, key, token)
         except Exception as exc:
-            logger.warning(f"Could not release {key}, it expires on its own: {exc}")
+            logger.warning(f"Could not release the lock of {mask_phone(phone)}, it expires on its own: {exc}")
 
     # Checked after releasing the lock, so a message saved while we worked is
     # never missed: its own wake-up either got the lock or saw ours.
@@ -111,7 +112,7 @@ def _wake(phone: str, countdown: int | None = None):
             process_farmer_messages.delay(phone)
     except Exception as exc:
         # The cleanup job wakes waiting farmers, so the message is not lost.
-        logger.error(f"Could not queue messages from {phone}: {exc}")
+        logger.error(f"Could not queue messages from {mask_phone(phone)}: {exc}")
 
 
 def _head(db: Session, phone: str):
@@ -143,7 +144,7 @@ def _has_ready_message(phone: str) -> bool:
             head = _head(db, phone)
             return head is not None and _is_ready(head, _now())
     except Exception as exc:
-        logger.error(f"Could not check for more messages from {phone}: {exc}")
+        logger.error(f"Could not check for more messages from {mask_phone(phone)}: {exc}")
         return False
 
 
@@ -187,7 +188,7 @@ def _handle_next_message(phone: str) -> tuple[str, int | None]:
         if head.status == MessageStatus.processing:
             # We hold the lock, so nobody is really working on it.
             logger.warning(
-                f"Message {head.message_id} from {phone} is stuck in processing; "
+                f"Message {message_ref(head.message_id)} from {mask_phone(phone)} is stuck in processing; "
                 f"the cleanup job will close it"
             )
             return "stuck", None
@@ -248,7 +249,7 @@ def _save(job: _Job, **values) -> bool:
         ).rowcount
         db.commit()
     if not changed:
-        logger.warning(f"Message {job.message_id} was taken over by the cleanup job")
+        logger.warning(f"Message {message_ref(job.message_id)} was taken over by the cleanup job")
     return bool(changed)
 
 
@@ -316,7 +317,7 @@ def _prepare_reply(job: _Job) -> tuple[str, int | None] | None:
         agent_attempts = job.agent_attempts + 1
         error = f"agent failed: {exc!r}"[:1000]
         logger.error(
-            f"Agent failed for message {job.message_id} from {job.phone} "
+            f"Agent failed for message {message_ref(job.message_id)} from {mask_phone(job.phone)} "
             f"(attempt {agent_attempts}/{MAX_AGENT_ATTEMPTS}): {exc!r}"
         )
         if not is_permanent_error(exc) and agent_attempts < MAX_AGENT_ATTEMPTS:
@@ -381,7 +382,7 @@ def _send_reply(job: _Job) -> tuple[str, int | None]:
             return "lost", None
         return "retry", delay
 
-    logger.error(f"Giving up on the reply to message {job.message_id}: {result.error}")
+    logger.error(f"Giving up on the reply to message {message_ref(job.message_id)}: {result.error}")
     _save(job, status=MessageStatus.failed, send_attempts=sends, error=error)
     return "done", None
 
@@ -461,7 +462,7 @@ def _update_advisory(message_id: str, **values):
             )
             db.commit()
     except Exception as exc:
-        logger.error(f"Could not update the advisory for message {message_id}: {exc}")
+        logger.error(f"Could not update the advisory for message {message_ref(message_id)}: {exc}")
 
 
 # ══ Web advisories ════════════════════════════════════════════
@@ -570,7 +571,7 @@ def process_advisory_request(
             exc=exc,
             countdown=countdown,
             kwargs={**(self.request.kwargs or {}), "reclaim": not was_reset},
-        )
+        ) from exc
 
 
 @dataclass
@@ -717,7 +718,7 @@ def cleanup_stuck_advisories(self):
             **_clean_up_messages(now),
         }
     except Exception as exc:
-        raise self.retry(exc=exc, countdown=60)
+        raise self.retry(exc=exc, countdown=60) from exc
 
 
 def _fail_stuck_web_advisories(now: datetime) -> int:
@@ -840,7 +841,7 @@ def _clean_up_messages(now: datetime) -> dict:
                 if changed:
                     given_up.append(row)
                     logger.warning(
-                        f"Message {row.message_id} from {row.phone}: {reason}; "
+                        f"Message {message_ref(row.message_id)} from {mask_phone(row.phone)}: {reason}; "
                         f"sending the apology"
                     )
                     db.execute(

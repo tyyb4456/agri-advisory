@@ -13,6 +13,7 @@ An AI-powered agricultural advisory platform for smallholder farmers in Punjab. 
 - [Project Structure](#project-structure)
 - [Local Setup](#local-setup)
   - [1. Clone the Repository](#1-clone-the-repository)
+  - [Run with Docker](#run-with-docker)
   - [2. Backend Setup](#2-backend-setup)
   - [3. Database Setup](#3-database-setup)
   - [4. Run Celery Workers](#4-run-celery-workers)
@@ -81,7 +82,7 @@ React Frontends
 
 **Backend**
 - [FastAPI](https://fastapi.tiangolo.com/) — async REST API
-- [SQLAlchemy](https://www.sqlalchemy.org/) (async) + [PostgreSQL](https://www.postgresql.org/) with PostGIS
+- [SQLAlchemy](https://www.sqlalchemy.org/) (async) + [PostgreSQL](https://www.postgresql.org/)
 - [Alembic](https://alembic.sqlalchemy.org/) — database migrations
 - [Celery](https://docs.celeryq.dev/) + [Redis](https://redis.io/) — task queue, beat scheduler, and conversation memory
 - [LangChain agents](https://docs.langchain.com/oss/python/langchain/agents) — tool-calling agent runtime on [LangGraph](https://langchain-ai.github.io/langgraph/)
@@ -100,10 +101,9 @@ React Frontends
 
 Make sure you have the following installed:
 
-- **Python 3.11+**
+- **[Docker](https://www.docker.com/)** with Compose, or Postgres 17 and Redis 7.4 of your own
+- **Python 3.12+** and **[uv](https://docs.astral.sh/uv/)**
 - **Node.js 20+** and **npm**
-- **PostgreSQL 16** with the **PostGIS extension**
-- **Redis 7**
 - A **Google AI Studio** API key (for Gemini)
 - *(Optional)* A **WhatsApp Business Cloud API** token and phone number ID for live WhatsApp messaging
 
@@ -139,7 +139,11 @@ agri_advisory/
 ├── agri-dashboard/                # React dashboard (extension workers)
 ├── farmer-portal/                 # React portal (farmer registration + scan)
 ├── alembic/                       # DB migrations
-├── requirements.txt
+├── scripts/check_stack.sh         # Builds and runs the whole stack as a check
+├── Dockerfile
+├── docker-compose.yml             # Production settings
+├── docker-compose.dev.yml         # Added for development
+├── pyproject.toml, uv.lock        # The Python packages
 └── .env                           # ← you create this
 ```
 
@@ -156,33 +160,52 @@ cd agri-advisory
 
 ---
 
+### Run with Docker
+
+Create `.env` first (see [Environment Variables](#environment-variables)). Every start runs the database migrations before the app.
+
+**Development:** your code is mounted, the API reloads, and Postgres and Redis are on `localhost:5433` and `localhost:6380`. Restart the worker and beat yourself after a change.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+```
+
+**Production:** the code comes from the image, and only the API can be reached, on `127.0.0.1:8000`. For an update, first stop the app and make a backup:
+
+```bash
+docker compose build
+docker compose stop api celery-worker celery-beat
+docker compose exec postgres pg_dump -U postgres -Fc -f /tmp/agri.dump agri_advisory
+docker compose cp postgres:/tmp/agri.dump ./agri.dump    # farmer data: move it to a safe place
+docker compose up -d --wait
+curl http://127.0.0.1:8000/ready
+```
+
+On the first start, skip the `stop`, `pg_dump` and `cp` lines.
+
+- `GET /health` says the process is up. `GET /ready` also checks Postgres and Redis and answers 200 or 503. Point your uptime monitor at `/ready`; the reason for a 503 is in the API's log.
+- **Behind a proxy**, set `TRUSTED_PROXIES`, or all callers share one rate limit. Requests from a proxy on the same machine reach the container from Docker's gateway address: `docker network inspect agri-advisor-ai_default --format '{{(index .IPAM.Config 0).Gateway}}'`. Check it again if the network is made again.
+- `docker compose down` keeps the data. `docker compose down --volumes` deletes the database.
+- `bash scripts/check_stack.sh` builds the image and tests the whole stack on a copy with its own data. CI does the same.
+
+Commands inside Docker, for example the first admin: `docker compose exec api python -m app.add_admin`
+
+---
+
 ### 2. Backend Setup
 
-**Create and activate a virtual environment:**
+To run the app without Docker:
 
 ```bash
-python -m venv venv
-source venv/bin/activate        # Linux/macOS
-# venv\Scripts\activate         # Windows
+uv sync
 ```
-
-**Install Python dependencies:**
-
-```bash
-pip install fastapi uvicorn[standard] sqlalchemy[asyncio] asyncpg psycopg2-binary \
-  alembic pydantic-settings passlib[bcrypt] pyjwt \
-  celery redis langchain langgraph langchain-google-genai \
-  openmeteo-requests requests-cache retry-requests httpx python-dotenv
-```
-
-> Or consolidate everything into a `requirements.txt` and run `pip install -r requirements.txt`.
 
 **Create your `.env` file** (see [Environment Variables](#environment-variables) below).
 
-**Start the FastAPI server:**
+**Start the FastAPI server** (after the [database setup](#3-database-setup)):
 
 ```bash
-uvicorn app.main:app --reload --port 8000 --no-proxy-headers
+uv run uvicorn app.main:app --reload --port 8000 --no-proxy-headers
 ```
 
 The API will be available at `http://localhost:8000`. With `ENVIRONMENT=development`, interactive docs are at `http://localhost:8000/docs`.
@@ -196,15 +219,13 @@ The API will be available at `http://localhost:8000`. With `ENVIRONMENT=developm
 ```bash
 psql -U postgres
 CREATE DATABASE agri_advisory;
-\c agri_advisory
-CREATE EXTENSION postgis;
 \q
 ```
 
 **Run all Alembic migrations:**
 
 ```bash
-alembic upgrade head
+uv run alembic upgrade head
 ```
 
 **Create your first admin.** The command asks for an email and a password of at least 12 characters. It can also reset an existing account:
@@ -228,18 +249,18 @@ uv run python -m app.manage_user logout worker@example.com
 
 ### 4. Run Celery Workers
 
-Open two additional terminal tabs (with the venv activated):
+Open two additional terminal tabs :
 
 **Tab 1 — Advisory + default worker:**
 
 ```bash
-celery -A app.tasks.celery_app worker --loglevel=info -Q advisory,default --pool=solo
+uv run celery -A app.tasks.celery_app worker --loglevel=info -Q advisory,default --pool=solo
 ```
 
 **Tab 2 — Celery Beat scheduler** (for nightly/weekly jobs):
 
 ```bash
-celery -A app.tasks.celery_app beat --loglevel=info
+uv run celery -A app.tasks.celery_app beat --loglevel=info
 ```
 
 > **Note:** `--pool=solo` is recommended for local development on Windows. On Linux/macOS you can use the default prefork pool.
@@ -304,6 +325,8 @@ WHATSAPP_VERIFY_TOKEN=any-long-random-value
 WHATSAPP_APP_SECRET=your-meta-app-secret   # without it, every incoming message is rejected
 
 # ── Docker Compose (required by docker-compose.yml) ───────────
+# Compose sets DATABASE_URL, REDIS_URL and ENVIRONMENT for its own containers.
+# The ports below are only open with docker-compose.dev.yml.
 # Use letters and digits only, and repeat them in DATABASE_URL and REDIS_URL:
 #   DATABASE_URL=postgresql+asyncpg://postgres:<POSTGRES_PASSWORD>@localhost:5433/agri_advisory
 #   REDIS_URL=redis://:<REDIS_PASSWORD>@localhost:6380/0
@@ -324,6 +347,11 @@ CORS_ORIGINS=http://localhost:3000,http://localhost:3001,http://localhost:5173
 # Addresses of the proxies in front of the API, for example 10.0.0.5 or 10.0.0.0/24.
 # Leave it blank without a proxy. Always start uvicorn with --no-proxy-headers.
 TRUSTED_PROXIES=
+
+# ── Error tracking (optional) ─────────────────────────────────
+# A Sentry DSN, for example https://publickey@o0.ingest.de.sentry.io/0. Blank is off.
+# Phones, messages and error texts are never sent.
+SENTRY_DSN=
 
 # ── Environment ───────────────────────────────────────────────
 # "development" turns on /docs. The default is "production".

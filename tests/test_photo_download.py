@@ -107,7 +107,7 @@ def test_redirects_are_not_followed(web, step):
 
 def test_nothing_is_requested_without_a_token(web, monkeypatch):
     monkeypatch.setattr(settings, "WHATSAPP_TOKEN", "")
-    with pytest.raises(Exception):
+    with pytest.raises(advisory_agent.ImageRefused):
         fetch(GRAPH)
     assert web.requests == []
 

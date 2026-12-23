@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.logs import message_ref
 from app.models.farmer import Farmer
 from app.models.field import Field
 from app.services import whatsapp
@@ -101,7 +102,7 @@ def test_missing_credentials_are_a_permanent_error(monkeypatch):
 def test_logs_say_what_really_happened(meta, caplog):
     caplog.set_level(logging.INFO)
     whatsapp.send_whatsapp_sync(PHONE, "hello")
-    assert "accepted" in caplog.text and "wamid.sent" in caplog.text
+    assert "accepted" in caplog.text and message_ref("wamid.sent") in caplog.text
 
     caplog.clear()
     meta.reply = meta_error(400, 131047, "Re-engagement message")
@@ -159,7 +160,7 @@ def test_report_is_retried_after_a_temporary_error(farmer_id, report_results, ca
 
     send_report(farmer_id)
     assert len(tries) == 2
-    assert "Weekly report sent" in caplog.text and "wamid.r" in caplog.text
+    assert "Weekly report sent" in caplog.text and message_ref("wamid.r") in caplog.text
     # Sent, so the same week is not sent again.
     send_report(farmer_id)
     assert len(tries) == 2

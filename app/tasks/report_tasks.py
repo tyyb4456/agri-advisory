@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from app.core import sync_db
 from app.core.config import settings
+from app.core.logs import mask_phone, message_ref
 from app.core.time import PAKISTAN_TIME, in_pakistan, utcnow  # noqa: F401 (PAKISTAN_TIME for tests)
 from app.services.whatsapp import send_whatsapp_sync
 from app.tasks.celery_app import celery_app
@@ -48,7 +49,7 @@ def generate_weekly_farmer_reports(self):
         # Farmers queued before the failure are queued again, but each one gets
         # a single report per week.
         logger.error(f"Could not queue weekly reports: {exc}")
-        raise self.retry(exc=exc, countdown=60 * 5)
+        raise self.retry(exc=exc, countdown=60 * 5) from exc
 
 
 class TemporarySendError(RuntimeError):
@@ -80,13 +81,13 @@ def send_farmer_report(self, farmer_id: str, week: str):
 
         result = send_whatsapp_sync(phone, report)
         if result.ok:
-            logger.info(f"Weekly report sent to {phone}, WhatsApp id {result.message_id}")
+            logger.info(f"Weekly report sent to {mask_phone(phone)}, WhatsApp id {message_ref(result.message_id)}")
             return {"status": "sent"}
         if result.temporary:
             raise TemporarySendError(result.error)
         # Most reports outside the 24-hour window end here until Phase 8 adds an
         # approved template. Retrying would fail the same way.
-        logger.warning(f"Weekly report NOT sent to {phone}: {result.error}")
+        logger.warning(f"Weekly report NOT sent to {mask_phone(phone)}: {result.error}")
         return {"status": "not_sent", "error": result.error}
 
     except Exception as exc:
@@ -95,8 +96,8 @@ def send_farmer_report(self, farmer_id: str, week: str):
             try:
                 redis_client.delete(key)   # let the retry send it
             except Exception as redis_exc:
-                logger.error(f"Could not release {key}: {redis_exc}")
-        raise self.retry(exc=exc, countdown=60 * (2 ** self.request.retries))
+                logger.error(f"Could not release the report key of farmer {farmer_id}: {redis_exc}")
+        raise self.retry(exc=exc, countdown=60 * (2 ** self.request.retries)) from exc
 
 
 def build_farmer_report(db: Session, farmer) -> str | None:

@@ -1,7 +1,8 @@
 # app/tasks/celery_app.py
 
-from celery import Celery
+from celery import Celery, signals
 from celery.schedules import crontab
+from app.core import errors, logs
 from app.core.config import settings
 
 celery_app = Celery(
@@ -65,3 +66,17 @@ celery_app.conf.update(
     },
     broker_transport_options={"socket_connect_timeout": 3},
 )
+
+
+# ── Logs and error tracking, in the worker and in beat ────────
+
+# Kept by the module: signals hold only weak references.
+signals.after_setup_logger.connect(logs.protect)
+signals.after_setup_task_logger.connect(logs.protect)
+
+
+@signals.celeryd_init.connect
+@signals.beat_init.connect
+def _start(**_kwargs):
+    logs.quiet_libraries()
+    errors.start(settings.SENTRY_DSN, settings.ENVIRONMENT)

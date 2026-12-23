@@ -24,7 +24,8 @@ def check_photo(data: bytes) -> str:
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as image:
+            # Only these decoders may touch a stranger's file.
+            with Image.open(io.BytesIO(data), formats=list(MEDIA_TYPES)) as image:
                 kind = image.format
                 width, height = image.size
                 if kind in MEDIA_TYPES and width * height <= MAX_PIXELS:

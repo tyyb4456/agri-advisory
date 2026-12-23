@@ -1,13 +1,32 @@
 # app/main.py
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from app.api.routes import farmers, webhooks, fields, auth, dashboard, detections, advisory
+from app.core import errors, health, logs
 from app.core.config import Settings, settings
 
 
 async def health_check():
+    """The process is up. This says nothing about Postgres or Redis."""
     return {"status": "ok", "version": "0.1.0"}
+
+
+async def readiness_check():
+    """Postgres and Redis answer. Public, so it never says what is wrong."""
+    if await health.is_ready():
+        return {"status": "ready"}
+    return JSONResponse({"status": "not ready"}, status_code=503)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logs.set_up_api()
+    errors.start(settings.SENTRY_DSN, settings.ENVIRONMENT)
+    yield
 
 
 def create_app(config: Settings = settings) -> FastAPI:
@@ -19,6 +38,7 @@ def create_app(config: Settings = settings) -> FastAPI:
         title="Agri Advisory API",
         description="AI-powered agricultural advisory for Punjab farmers",
         version="0.1.0",
+        lifespan=lifespan,
         **docs,
     )
 
@@ -39,6 +59,7 @@ def create_app(config: Settings = settings) -> FastAPI:
     app.include_router(dashboard.router,  prefix="/api/v1/dashboard",  tags=["Dashboard"])
 
     app.get("/health")(health_check)
+    app.get("/ready")(readiness_check)
     return app
 
 

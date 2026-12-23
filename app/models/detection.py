@@ -9,11 +9,10 @@ import uuid
 from datetime import datetime
 from sqlalchemy import String, Float, Text, ForeignKey, Index, Boolean
 from sqlalchemy.dialects.postgresql import UUID, JSONB
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column
 from app.core.time import utcnow
 from app.models import Base
 from app.models.types import UTCDateTime
-from app.models.farmer import Farmer
 
 
 class Detection(Base):
@@ -50,9 +49,6 @@ class Detection(Base):
 
     channel: Mapped[str] = mapped_column(String(20), default="web")  # web | whatsapp
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
-
-    # Relationships
-    farmer: Mapped["Farmer"] = relationship("Farmer", foreign_keys=[farmer_phone])  # noqa: F821
 
     __table_args__ = (
         Index("ix_detections_farmer_phone", "farmer_phone"),

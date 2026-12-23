@@ -72,7 +72,6 @@ def _known_crop(value: str) -> str:
 
 Crop = Annotated[str, AfterValidator(_known_crop)]
 
-LANGUAGES = ("ur", "en")
 Language = Literal["ur", "en"]
 
 

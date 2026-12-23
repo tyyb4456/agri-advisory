@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 
 from app.core import sync_db
 from app.core.config import settings
+from app.core.logs import mask_phone
 from app.core.time import utcnow
 from app.models.farmer import Farmer
 from app.models.field import Field
@@ -122,7 +123,7 @@ def load_history(phone: str) -> list:
     try:
         raw = redis_client.lrange(_history_key(phone), 0, -1)
     except Exception as exc:
-        logger.warning(f"Could not load history for {phone}: {exc}")
+        logger.warning(f"Could not load history for {mask_phone(phone)}: {exc}")
         return []
 
     messages = []
@@ -153,7 +154,7 @@ def save_history(phone: str, human_text: str, ai_text: str):
         pipe.expire(key, HISTORY_TTL)
         pipe.execute()
     except Exception as exc:
-        logger.warning(f"Could not save history for {phone}: {exc}")
+        logger.warning(f"Could not save history for {mask_phone(phone)}: {exc}")
 
 
 def _location_key(phone: str) -> str:
@@ -169,7 +170,7 @@ def _save_pending_location(phone: str, latitude: float, longitude: float):
             json.dumps({"latitude": latitude, "longitude": longitude}),
         )
     except Exception as exc:
-        logger.warning(f"Could not save pending location for {phone}: {exc}")
+        logger.warning(f"Could not save pending location for {mask_phone(phone)}: {exc}")
 
 
 def _load_pending_location(phone: str) -> tuple[Optional[float], Optional[float]]:
@@ -179,7 +180,7 @@ def _load_pending_location(phone: str) -> tuple[Optional[float], Optional[float]
             data = json.loads(raw)
             return data.get("latitude"), data.get("longitude")
     except Exception as exc:
-        logger.warning(f"Could not load pending location for {phone}: {exc}")
+        logger.warning(f"Could not load pending location for {mask_phone(phone)}: {exc}")
     return None, None
 
 
@@ -187,7 +188,7 @@ def _clear_pending_location(phone: str):
     try:
         redis_client.delete(_location_key(phone))
     except Exception as exc:
-        logger.warning(f"Could not clear pending location for {phone}: {exc}")
+        logger.warning(f"Could not clear pending location for {mask_phone(phone)}: {exc}")
 
 
 # ── Validated tool input ──────────────────────────────────────
@@ -413,7 +414,7 @@ def _build_tools(
         try:
             b64, media_type = _fetch_image_bytes(image_url, image_b64, image_media_type)
         except Exception as exc:
-            logger.error(f"Image fetch failed for {phone}: {exc}")
+            logger.error(f"Image fetch failed for {mask_phone(phone)}: {exc}")
             if not _is_dead_link(exc):
                 raise   # temporary: let the task retry with the same photo
             return "Could not download the photo. Ask the farmer to resend it."
@@ -424,7 +425,7 @@ def _build_tools(
         try:
             media_type = check_photo(base64.b64decode(b64))
         except NotAPhoto as exc:
-            logger.warning(f"Unusable photo from {phone}: {exc}")
+            logger.warning(f"Unusable photo from {mask_phone(phone)}: {exc}")
             return (
                 "The file is not a photo that can be analysed. Ask the farmer to "
                 "send a clear crop photo."
@@ -438,7 +439,7 @@ def _build_tools(
         except ModelInvalidRequestError as exc:
             # The model rejected this image. Any other failure propagates so the
             # task can retry instead of giving advice without seeing the photo.
-            logger.error(f"Photo rejected by vision model for {phone}: {exc}")
+            logger.error(f"Photo rejected by vision model for {mask_phone(phone)}: {exc}")
             return (
                 "The photo could not be read. Ask the farmer to resend a clear "
                 "photo or describe the symptoms."
@@ -568,10 +569,10 @@ def _build_tools(
             if lat is not None and lng is not None:
                 _clear_pending_location(phone)
 
-            logger.info(f"Profile saved for {phone}")
+            logger.info(f"Profile saved for {mask_phone(phone)}")
             return f"Profile saved for {saved_name}."
         except Exception as exc:
-            logger.error(f"Profile save failed for {phone}: {exc}")
+            logger.error(f"Profile save failed for {mask_phone(phone)}: {exc}")
             return "Could not save the profile right now. Please try again."
 
     @tool
@@ -626,7 +627,7 @@ def _build_tools(
             _clear_pending_location(phone)
             return "Field location saved."
         except Exception as exc:
-            logger.error(f"Location save failed for {phone}: {exc}")
+            logger.error(f"Location save failed for {mask_phone(phone)}: {exc}")
             return "Could not save the location right now."
 
     return [
@@ -799,7 +800,7 @@ def run_agent_turn(
     new_messages = result.get("messages", [])[len(messages):]
     reply = _extract_final_text(new_messages)
     if not reply:
-        raise EmptyAgentReply(f"Agent returned no text for {phone}")
+        raise EmptyAgentReply("Agent returned no text")
 
     save_history(phone, history_text, reply)
     return reply

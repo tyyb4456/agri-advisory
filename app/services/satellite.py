@@ -5,12 +5,15 @@ import openmeteo_requests
 import requests_cache
 from celery.exceptions import SoftTimeLimitExceeded
 from retry_requests import retry
-from datetime import date, timedelta
 
 logger = logging.getLogger(__name__)
 
 # ── Open-Meteo client (free, no API key) ──────────────────────
-cache_session = requests_cache.CachedSession(".weather_cache", expire_after=3600)
+# In the system temp folder: it holds farm coordinates, and the app may not be
+# allowed to write in its own folder.
+cache_session = requests_cache.CachedSession(
+    "agri_weather_cache", use_temp=True, expire_after=3600
+)
 retry_session = retry(cache_session, retries=3, backoff_factor=0.5)
 openmeteo = openmeteo_requests.Client(session=retry_session)
 
@@ -60,11 +63,12 @@ def get_weather_for_field(latitude: float, longitude: float) -> dict:
             ],
         }
 
-        logger.info(f"Weather fetched for ({latitude}, {longitude}): {weather['temperature_c']}°C")
+        logger.info("Weather fetched")
         return weather
 
     except SoftTimeLimitExceeded:
         raise   # the task is out of time, which is not a weather failure
     except Exception as e:
-        logger.error(f"Weather fetch failed for ({latitude}, {longitude}): {e}")
+        # Not the text of the error: it has the coordinates.
+        logger.error(f"Weather fetch failed: {type(e).__name__}")
         return {}

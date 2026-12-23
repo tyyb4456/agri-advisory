@@ -4,13 +4,11 @@ import uuid
 from datetime import datetime
 from sqlalchemy import Boolean, CheckConstraint, Index, String
 from sqlalchemy.dialects.postgresql import UUID, JSONB
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, mapped_column
 from app.core.time import utcnow
 from app.models import Base
 from app.models.types import UTCDateTime
 from app.schemas.types import E164_SQL
-from app.models.advisory import AdvisoryRequest
-from app.models.field import Field
 
 
 class Farmer(Base):
@@ -29,20 +27,6 @@ class Farmer(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         UTCDateTime, default=utcnow, onupdate=utcnow, nullable=False
-    )
-
-    # Relationships — allow ORM-level joins instead of N+1 queries
-    fields: Mapped[list["Field"]] = relationship(  # noqa: F821
-        "Field",
-        back_populates="farmer",
-        primaryjoin="and_(Farmer.phone_number == Field.farmer_phone, Field.is_active == True)",
-        lazy="select",
-    )
-    advisory_requests: Mapped[list["AdvisoryRequest"]] = relationship(  # noqa: F821
-        "AdvisoryRequest",
-        back_populates="farmer",
-        foreign_keys="AdvisoryRequest.farmer_phone",
-        lazy="select",
     )
 
     __table_args__ = (

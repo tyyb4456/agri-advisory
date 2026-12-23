@@ -31,8 +31,9 @@ class Field(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
-    # Relationship back to Farmer — enables farmer.fields and field.farmer
-    farmer: Mapped["Farmer"] = relationship("Farmer", back_populates="fields")  # noqa: F821
+    # Never read, but keep it: it tells SQLAlchemy to insert a new farmer before
+    # their field. Without it the order depends on the names of the classes.
+    farmer: Mapped["Farmer"] = relationship("Farmer")  # noqa: F821
 
     __table_args__ = (
         Index("ix_fields_farmer_phone_active", "farmer_phone", "is_active"),

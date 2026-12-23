@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dependencies import get_db
 from app.core.config import settings
+from app.core.logs import mask_phone, message_ref
 from app.models.whatsapp_message import MessageStatus, WhatsAppMessage
 from app.services.whatsapp import extract_failed_deliveries, extract_messages
 from app.tasks.advisory_tasks import process_farmer_messages
@@ -99,7 +100,7 @@ async def receive_whatsapp(
                 to_wake.append(message["from_number"])
         except Exception:
             problems += 1
-            logger.exception(f"Could not save WhatsApp message {message['message_id']}")
+            logger.exception(f"Could not save WhatsApp message {message_ref(message['message_id'])}")
             try:
                 await db.rollback()
             except Exception:
@@ -111,7 +112,7 @@ async def receive_whatsapp(
             process_farmer_messages.delay(phone)
         except Exception as exc:
             problems += 1
-            logger.error(f"Could not queue messages from {phone}: {exc}")
+            logger.error(f"Could not queue messages from {mask_phone(phone)}: {exc}")
 
     if problems:
         # Meta sends the whole payload again; nothing is answered twice.
@@ -152,7 +153,7 @@ async def _store_message(message: dict, db: AsyncSession) -> bool:
         )
     )
     if status is None:
-        raise RuntimeError(f"Message {message['message_id']} could not be saved")
+        raise RuntimeError(f"Message {message_ref(message['message_id'])} could not be saved")
     return status in (MessageStatus.queued, MessageStatus.processing)
 
 
@@ -160,8 +161,8 @@ async def _record_failed_deliveries(payload, db: AsyncSession):
     """Log failed deliveries and mark the message we were answering as failed."""
     for failure in extract_failed_deliveries(payload):
         logger.warning(
-            f"WhatsApp could not deliver message {failure['message_id']} "
-            f"to {failure['recipient']}: {failure['error']}"
+            f"WhatsApp could not deliver message {message_ref(failure['message_id'])} "
+            f"to {mask_phone(failure['recipient'])}: {failure['error']}"
         )
         if not failure["message_id"]:
             continue

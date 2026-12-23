@@ -9,6 +9,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from kombu.exceptions import OperationalError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -315,6 +316,6 @@ def test_web_request_is_queued(client, queue, farmer, rows, submit, portal_on):
 def test_queueing_fails_fast_when_the_broker_is_down():
     # conftest points Redis at a closed port, so this uses the real client.
     started = time.monotonic()
-    with pytest.raises(Exception):
+    with pytest.raises(OperationalError):
         advisory_tasks.process_advisory_request.delay(str(uuid.uuid4()))
     assert time.monotonic() - started < 15

@@ -1,6 +1,5 @@
 """M9: bad input is refused with a 4xx and never stored, and never causes a 500."""
 
-import json
 
 import pytest
 from sqlalchemy import select
@@ -11,7 +10,7 @@ from app.models.farmer import Farmer
 from app.models.field import Field
 from app.models.user import UserRole
 from app.services.whatsapp import extract_messages
-from fakes import WEBHOOK, login_headers, post_signed, sign, whatsapp_payload
+from fakes import WEBHOOK, login_headers, sign, whatsapp_payload
 
 PHONE = "+923001234567"
 
@@ -273,8 +272,18 @@ def routes():
 
 
 @pytest.mark.parametrize("method, path", routes())
-def test_no_route_answers_bad_input_with_a_500(client, admin, farmer, portal_on, method, path):
+def test_no_route_answers_bad_input_with_a_500(
+    client, admin, farmer, portal_on, monkeypatch, method, path
+):
     import re
+
+    from app.core import health
+
+    async def ready():
+        return True
+
+    # Its 503 is about the servers and not the input; see test_ready.py.
+    monkeypatch.setattr(health, "is_ready", ready)
 
     url = re.sub(r"\{[^}]+\}", GARBAGE, path)
     tries = [

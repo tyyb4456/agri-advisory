@@ -79,6 +79,10 @@ class Settings(BaseSettings):
     # X-Forwarded-For is believed only when the connection comes from one.
     TRUSTED_PROXIES: Annotated[list[Network], NoDecode] = []
 
+    # Error tracking. Blank turns it off. Phones, messages and error texts are
+    # never sent, see app/core/errors.py.
+    SENTRY_DSN: str = ""
+
     # ── Limits ────────────────────────────────────────────────
     PHONE_MESSAGES_PER_HOUR: int = Field(default=20, ge=0)
     # Days are calendar days in Pakistan. 0 stops Gemini completely.
@@ -94,6 +98,17 @@ class Settings(BaseSettings):
                 f"must have at least {MIN_SECRET_KEY_LENGTH} characters. Make one with: "
                 f'python -c "import secrets; print(secrets.token_urlsafe(48))"'
             )
+        return value
+
+    @field_validator("SENTRY_DSN")
+    @classmethod
+    def _check_dsn(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return value
+        parts = urlsplit(value)
+        if parts.scheme != "https" or not parts.username or not parts.path.strip("/").isdigit():
+            raise ValueError("must look like https://publickey@o0.ingest.de.sentry.io/0")
         return value
 
     @field_validator("CORS_ORIGINS", mode="before")
