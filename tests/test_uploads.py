@@ -1,6 +1,5 @@
 """M9, m8: only real photos are accepted, and uploads are read in chunks with a limit."""
 
-import base64
 
 import pytest
 from sqlalchemy import select
@@ -9,7 +8,6 @@ from starlette.datastructures import UploadFile
 
 from app.models.advisory import AdvisoryRequest
 from app.models.farmer import Farmer
-from app.services import advisory_agent
 from app.tasks import advisory_tasks
 from fakes import FakeQueue, image_bytes
 
@@ -110,36 +108,3 @@ def test_a_photo_at_the_limit_is_accepted(client, engine, farmer, queue, portal_
     photo = image_bytes("JPEG")
     content = photo + b"\x00" * (10 * MB - len(photo))
     assert scan(client, content).status_code == 200
-
-
-# ── WhatsApp photos ───────────────────────────────────────────
-
-@pytest.fixture
-def diagnosed(monkeypatch, engine):
-    calls = []
-
-    def fake_diagnose(image_b64, media_type, crop_type):
-        calls.append(media_type)
-        return '{"has_disease": false}'
-
-    monkeypatch.setattr(advisory_agent, "_diagnose_image", fake_diagnose)
-    return calls
-
-
-def photo_tool(content):
-    b64 = base64.b64encode(content).decode()
-    tools = advisory_agent._build_tools(
-        PHONE, None, b64, "image/jpeg", None, None, lambda: None
-    )
-    return {tool.name: tool for tool in tools}["analyze_crop_photo"]
-
-
-def test_a_file_that_is_not_a_photo_never_reaches_the_model(diagnosed):
-    reply = photo_tool(b"not a photo at all" * 100).invoke({})
-    assert diagnosed == []
-    assert "not a photo" in reply.lower()
-
-
-def test_a_real_photo_reaches_the_model_with_its_real_type(diagnosed):
-    photo_tool(image_bytes("PNG")).invoke({})
-    assert diagnosed == ["image/png"]

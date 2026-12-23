@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.models.user import UserRole
-from app.services import advisory_agent
+from app.services.agent import runner
 from app.tasks import advisory_tasks, report_tasks
 from fakes import FakeQueue, SqlLog, image_bytes, login_headers
 
@@ -44,7 +44,7 @@ def agent(monkeypatch):
 
     fake = Agent()
     fake.calls = []
-    monkeypatch.setattr(advisory_agent, "run_agent_turn", fake)
+    monkeypatch.setattr(runner, "run_agent_turn", fake)
     return fake
 
 
@@ -76,7 +76,6 @@ def test_a_web_scan_still_has_an_image_after_the_photo_is_erased(
     assert stored.image_b64 is None
     assert stored.has_image is True
 
-    assert client.get(f"/api/v1/detections/scan/{advisory_id}").json()["has_image"] is True
     history = client.get(f"/api/v1/advisory/farmer/{PHONE}").json()
     assert [item["has_image"] for item in history] == [True]
     detail = client.get(f"/api/v1/advisory/farmer/{PHONE}/{advisory_id}").json()
@@ -114,8 +113,6 @@ def test_lists_and_status_checks_never_load_the_photo(client, engine, farmer, qu
         for path, headers in [
             (f"/api/v1/advisory/farmer/{PHONE}", None),
             (f"/api/v1/advisory/farmer/{PHONE}/{advisory_id}", None),
-            (f"/api/v1/advisory/status/{advisory_id}", None),
-            (f"/api/v1/detections/scan/{advisory_id}", None),
             ("/api/v1/advisory/", staff),
             ("/api/v1/dashboard/advisories/recent", staff),
             (f"/api/v1/dashboard/farmers/{PHONE}", staff),

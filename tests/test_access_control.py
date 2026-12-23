@@ -29,11 +29,9 @@ PORTAL = {
     ("GET", "/api/v1/farmers/check"),
     ("POST", "/api/v1/fields/"),
     ("POST", "/api/v1/advisory/"),
-    ("GET", "/api/v1/advisory/status/{advisory_id}"),
     ("GET", "/api/v1/advisory/farmer/{farmer_phone}"),
     ("GET", "/api/v1/advisory/farmer/{farmer_phone}/{advisory_id}"),
     ("POST", "/api/v1/detections/scan"),
-    ("GET", "/api/v1/detections/scan/{advisory_id}"),
 }
 
 
@@ -115,6 +113,24 @@ def test_portal_setting_is_off_unless_someone_turns_it_on():
     from app.core.config import Settings
 
     assert Settings.model_fields["FARMER_PORTAL_ENABLED"].default is False
+
+
+def test_an_id_alone_does_not_open_an_answer(client, engine, portal_on):
+    """m3: the two status routes needed only the id. The one that is left needs the phone too."""
+    with Session(engine) as db:
+        db.add_all([Farmer(phone_number=PHONE, name="Ali"),
+                    Farmer(phone_number="+923331112222", name="Sara")])
+        db.flush()
+        question = AdvisoryRequest(farmer_phone=PHONE, response_text="private", channel="web")
+        db.add(question)
+        db.commit()
+        number = question.id
+    for path in (f"advisory/status/{number}", f"detections/scan/{number}",
+                 f"advisory/farmer/+923331112222/{number}"):
+        assert client.get(f"/api/v1/{path}").status_code in (404, 405), path
+    answer = client.get(f"/api/v1/advisory/farmer/{PHONE}/{number}").json()
+    assert {"id", "status", "response_text", "updated_at", "channel", "created_at",
+            "has_image"} <= set(answer)
 
 
 # ── Web questions ─────────────────────────────────────────────

@@ -214,8 +214,6 @@ def test_deleting_a_field_with_a_bad_id_is_refused(client, admin):
 @pytest.mark.parametrize(
     "path",
     [
-        "/api/v1/advisory/status/not-a-uuid",
-        "/api/v1/detections/scan/not-a-uuid",
         f"/api/v1/advisory/farmer/{PHONE}/not-a-uuid",
         "/api/v1/advisory/farmer/not-a-phone",
         f"/api/v1/advisory/farmer/{PHONE}?limit=-1",

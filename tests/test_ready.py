@@ -54,6 +54,8 @@ def test_not_ready_when_one_part_is_down(client, parts, name, problem, caplog):
 def test_many_calls_are_one_check(client, parts, monkeypatch):
     from app.core import health
 
+    # Long enough for 20 calls on a slow computer.
+    monkeypatch.setattr(health, "KEEP_SECONDS", 60)
     for _ in range(20):
         client.get("/ready")
     assert parts["calls"].count("postgres") == 1

@@ -1,4 +1,4 @@
-# app/api/v1/auth.py
+# app/api/routes/auth.py
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm

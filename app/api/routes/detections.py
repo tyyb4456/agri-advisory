@@ -2,7 +2,6 @@
 
 import base64
 import logging
-import uuid
 from typing import Annotated
 
 import redis.asyncio as aioredis
@@ -12,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.queueing import check_web_usage, queue_web_advisory
 from app.core.dependencies import get_db, get_redis, require_farmer_portal
-from app.core.rate_limit import disease_scan_limit, poll_limit
+from app.core.rate_limit import disease_scan_limit
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.schemas.types import MAX_QUERY_LENGTH, Phone
@@ -56,7 +55,8 @@ async def scan_crop_image(
 
     The photo must really be a JPEG, PNG or WebP image; the type the browser
     claims is ignored. The farmer must be registered and active, or the answer
-    is 404. Rate-limited to cap the cost of the analysis.
+    is 404. Rate-limited to cap the cost of the analysis. Poll the result at
+    /advisory/farmer/{phone}/{id}.
     """
     img_bytes = await read_limited(image)
     try:
@@ -97,38 +97,4 @@ async def scan_crop_image(
         "id":      str(advisory.id),
         "status":  "pending",
         "message": "Image received. Analysis in progress (~15–20 seconds).",
-    }
-
-
-@router.get(
-    "/scan/{advisory_id}",
-    dependencies=[Depends(require_farmer_portal), Depends(poll_limit)],
-)
-async def get_scan_result(
-    advisory_id: uuid.UUID,
-    db: AsyncSession = Depends(get_db),
-):
-    """Poll for the result of a disease scan. Anyone with the ID may read it."""
-    result = await db.execute(
-        select(
-            AdvisoryRequest.id,
-            AdvisoryRequest.status,
-            AdvisoryRequest.response_text,
-            AdvisoryRequest.channel,
-            AdvisoryRequest.created_at,
-            AdvisoryRequest.has_image,
-        )
-        .where(AdvisoryRequest.id == advisory_id)
-    )
-    row = result.one_or_none()
-    if not row:
-        raise HTTPException(status_code=404, detail="Scan not found")
-
-    return {
-        "id":            str(row.id),
-        "status":        row.status,
-        "response_text": row.response_text,
-        "channel":       row.channel,
-        "created_at":    row.created_at.isoformat(),
-        "has_image":     row.has_image,
     }

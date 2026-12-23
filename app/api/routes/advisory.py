@@ -1,12 +1,12 @@
-# app/api/v1/advisory.py
+# app/api/routes/advisory.py
 """
 Advisory endpoints — farmer-facing history and detail views.
 
 Who uses what:
   GET  /advisory/farmer/{phone}          → farmer portal (no auth, rate-limited)
-  GET  /advisory/farmer/{phone}/{id}     → farmer portal (no auth, rate-limited)
+  GET  /advisory/farmer/{phone}/{id}     → farmer portal: one advisory, also to wait for
+                                           the answer to a question or a photo scan
   POST /advisory/                        → farmer portal text-only queries
-  GET  /advisory/status/{id}             → farmer portal polling scan results
   GET  /advisory/                        → dashboard (extension workers only)
 
 The farmer portal endpoints have no login, so they return 404 unless
@@ -113,10 +113,11 @@ async def get_advisory_detail(
     advisory_id: uuid.UUID,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    _=Depends(farmer_read_limit),
+    _=Depends(poll_limit),
 ):
     """
-    Full advisory detail including the AI response text.
+    Full advisory detail including the AI response text. The portal also asks
+    this again and again until status is "completed" or "failed".
     Scoped to the farmer — can only retrieve their own advisories.
     """
 
@@ -164,7 +165,8 @@ async def submit_advisory(
 ):
     """
     Farmer submits a text question from the portal (no photo).
-    Returns immediately with advisory ID — client polls /advisory/status/{id}.
+    Returns immediately with advisory ID — the client then polls
+    /advisory/farmer/{phone}/{id}.
 
     202 Accepted means "queued, not yet complete."
     """
@@ -201,42 +203,7 @@ async def submit_advisory(
     }
 
 
-# ── 4. Poll advisory status ───────────────────────────────────
-@router.get("/status/{advisory_id}", dependencies=[Depends(require_farmer_portal)])
-async def get_advisory_status(
-    advisory_id: uuid.UUID,
-    request: Request,
-    db: AsyncSession = Depends(get_db),
-    _=Depends(poll_limit),
-):
-    """
-    Lightweight status poll — used by the portal while waiting for results.
-    Returns status + response_text once completed.
-    Does NOT require farmer_phone — UUID is unguessable enough for polling.
-    """
-
-    result = await db.execute(
-        select(
-            AdvisoryRequest.id,
-            AdvisoryRequest.status,
-            AdvisoryRequest.response_text,
-            AdvisoryRequest.updated_at,
-        )
-        .where(AdvisoryRequest.id == advisory_id)
-    )
-    row = result.one_or_none()
-    if not row:
-        raise HTTPException(status_code=404, detail="Advisory not found")
-
-    return {
-        "id":            str(row.id),
-        "status":        row.status,
-        "response_text": row.response_text,
-        "updated_at":    row.updated_at.isoformat(),
-    }
-
-
-# ── 5. All advisories — extension workers only ────────────────
+# ── 4. All advisories — extension workers only ────────────────
 @router.get("/", dependencies=[Depends(require_extension_worker)])
 async def list_all_advisories(
     db: AsyncSession = Depends(get_db),

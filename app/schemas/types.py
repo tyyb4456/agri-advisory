@@ -8,6 +8,7 @@ database has CHECK constraints with the same limits, as a last line of defence.
 """
 
 import re
+import unicodedata
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, StringConstraints
@@ -77,6 +78,27 @@ Language = Literal["ur", "en"]
 
 # ── Text ──────────────────────────────────────────────────────
 
+def _one_line(value):
+    """
+    Line breaks become spaces, and control and invisible characters go. Two
+    invisible ones stay, because Urdu words need them (ZWNJ and ZWJ).
+    """
+    if not isinstance(value, str):
+        return value
+    kept = []
+    for char in value:
+        kind = unicodedata.category(char)
+        if kind in ("Cc", "Zl", "Zp"):
+            kept.append(" ")
+        elif kind != "Cf" or char in "\u200c\u200d":
+            kept.append(char)
+    return " ".join("".join(kept).split())
+
+
+def _line(max_length: int):
+    return Annotated[_text(max_length), BeforeValidator(_one_line)]
+
+
 def _text(max_length: int, min_length: int = 1):
     return Annotated[
         str,
@@ -84,8 +106,8 @@ def _text(max_length: int, min_length: int = 1):
     ]
 
 
-Name = _text(100)              # farmer, field, village, district: VARCHAR(100)
-ShortText = _text(50)          # soil type, irrigation method: VARCHAR(50)
+Name = _line(100)              # farmer, field, village, district: VARCHAR(100)
+ShortText = _line(50)          # soil type, irrigation method: VARCHAR(50)
 MAX_QUERY_LENGTH = 2000
 QueryText = _text(MAX_QUERY_LENGTH)
 

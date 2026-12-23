@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.models.farmer import Farmer
 from app.models.field import Field
-from app.services import advisory_agent
+from app.services.agent import tools as agent_tools
 
 PHONE = "+923001234567"
 NEW_PHONE = "+923007654321"
@@ -39,11 +39,8 @@ def registered(engine):
         db.commit()
 
 
-def tools(phone=PHONE, latitude=None, longitude=None):
-    built = advisory_agent._build_tools(
-        phone, None, None, None, latitude, longitude, lambda: None
-    )
-    return {tool.name: tool for tool in built}
+def tools(phone=PHONE):
+    return {tool.name: tool for tool in agent_tools.build_tools(phone)}
 
 
 def save(phone=PHONE, **values):
@@ -150,8 +147,6 @@ def test_a_deactivated_farmer_who_onboards_again_is_active(engine, registered):
         {"crop_type": "gandum/unicorn"},
         {"area_ha": -5},
         {"area_ha": 0},
-        {"latitude": 999, "longitude": 74.3},
-        {"latitude": 31.5, "longitude": -500},
         {"name": "x" * 101},
         {"district": "x" * 101},
         {"soil_type": "x" * 51},
@@ -175,15 +170,9 @@ def test_a_crop_name_in_capitals_is_accepted(engine, registered):
     assert state(engine)["field"]["crop_type"] == "wheat"
 
 
-def test_a_shared_location_out_of_range_is_refused(engine, registered):
-    reply = tools()["save_field_location"].invoke({"latitude": 999, "longitude": 74.3})
-    assert "cannot save" in reply.lower()
-    assert state(engine) == BEFORE
-
-
-def test_a_valid_shared_location_is_saved(engine, registered):
-    tools()["save_field_location"].invoke({"latitude": 30.1, "longitude": 71.4})
-    assert state(engine) == after(latitude=30.1, longitude=71.4)
+def test_the_model_cannot_set_the_location():
+    """Code saves the location that was shared, see test_agent_turn.py."""
+    assert not {"latitude", "longitude"} & set(tools()["save_farmer_profile"].args)
 
 
 def test_the_tool_description_says_details_can_change_one_at_a_time():

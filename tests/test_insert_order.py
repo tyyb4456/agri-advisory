@@ -43,12 +43,10 @@ def test_a_farmer_and_a_field_saved_together(strict_engine):
 
 def test_the_agent_registers_a_new_farmer(strict_engine, monkeypatch):
     from app.core import sync_db
-    from app.services import advisory_agent
+    from app.services.agent import tools as agent_tools
 
     monkeypatch.setattr(sync_db, "engine", strict_engine)
-    tools = {t.name: t for t in advisory_agent._build_tools(
-        PHONE, None, None, None, None, None, lambda: None
-    )}
+    tools = {t.name: t for t in agent_tools.build_tools(PHONE)}
     answer = tools["save_farmer_profile"].invoke(
         {"name": "Ali", "district": "Lahore", "crop_type": "wheat"}
     )

@@ -23,7 +23,8 @@ from app.core.time import utcnow
 from app.models.farmer import Farmer
 from app.models.field import Field
 from app.models.whatsapp_message import MessageStatus, WhatsAppMessage
-from app.services import advisory_agent, satellite
+from app.services import satellite
+from app.services.agent import runner
 from app.services.whatsapp import SendResult
 from app.tasks import advisory_tasks, report_tasks
 from fakes import FakeQueue, FakeRedis, post_signed, whatsapp_payload
@@ -57,7 +58,7 @@ def test_a_message_that_goes_wrong_everywhere(client, engine, monkeypatch, logs)
     def broken_agent(**kwargs):
         raise RuntimeError("agent down")
 
-    monkeypatch.setattr(advisory_agent, "run_agent_turn", broken_agent)
+    monkeypatch.setattr(runner, "run_agent_turn", broken_agent)
     monkeypatch.setattr(
         advisory_tasks, "send_whatsapp_sync",
         lambda phone, text: SendResult(ok=False, error="HTTP 400"),

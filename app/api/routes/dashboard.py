@@ -1,4 +1,4 @@
-# app/api/v1/dashboard.py
+# app/api/routes/dashboard.py
 """
 Dashboard API — optimized queries + Redis caching on expensive aggregations.
 

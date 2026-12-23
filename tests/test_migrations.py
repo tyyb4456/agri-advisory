@@ -26,6 +26,8 @@ PHASE4_REVISION = "3b8f6d2a9c41"
 PHASE4 = ROOT / f"alembic/versions/{PHASE4_REVISION}_phase4_clean_data.py"
 PHASE5_REVISION = "9d2e7c4b1a60"
 PHASE5 = ROOT / f"alembic/versions/{PHASE5_REVISION}_phase5_token_version.py"
+PHASE7_REVISION = "4e8b1f6a2d73"
+PHASE7 = ROOT / f"alembic/versions/{PHASE7_REVISION}_phase7_detections_and_agent_runs.py"
 PHASE3_SCHEMA = ROOT / "tests/data/schema_7c4e2a9b1f30.sqlite.sql"
 
 
@@ -44,9 +46,9 @@ def columns(conn, table):
     return {column["name"] for column in sa.inspect(conn).get_columns(table)}
 
 
-def test_phase5_is_the_only_head():
+def test_phase7_is_the_only_head():
     scripts = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert scripts.get_heads() == [PHASE5_REVISION]
+    assert scripts.get_heads() == [PHASE7_REVISION]
 
 
 def test_phase3_matches_the_models_and_can_be_undone(tmp_path):
@@ -145,6 +147,8 @@ def test_phase4_matches_the_models_and_can_be_undone(tmp_path):
 
         step(migration.upgrade)
         for table in PHASE4_TABLES:
+            if table == "detections":
+                continue   # changed again in phase 7, and checked there
             model = Base.metadata.tables[table]
             # users.token_version came later, in phase 5.
             expected = {c.name for c in model.columns} - {"token_version"}
@@ -208,6 +212,69 @@ def test_phase5_adds_token_version_and_can_be_undone(tmp_path):
             assert conn.exec_driver_sql("SELECT count(*) FROM users").scalar() == 1
 
 
+def test_phase7_matches_the_models_and_can_be_undone(tmp_path):
+    from app.models import AgentRun, Detection
+
+    phase4, migration = load(PHASE4), load(PHASE7)
+    engine = sa.create_engine(f"sqlite:///{(tmp_path / 'm.db').as_posix()}")
+
+    with engine.begin() as conn:
+        for statement in PHASE3_SCHEMA.read_text(encoding="utf-8").split(";"):
+            body = "\n".join(
+                line for line in statement.splitlines() if not line.startswith("--")
+            ).strip()
+            if body:
+                conn.exec_driver_sql(body)
+        conn.exec_driver_sql(PHASE3_ROWS[0])
+
+        def step(function):
+            with Operations.context(MigrationContext.configure(conn)):
+                function()
+
+        def farmer_link():
+            return [(k["constrained_columns"], k["options"])
+                    for k in sa.inspect(conn).get_foreign_keys("detections")
+                    if k["referred_table"] == "farmers"]
+
+        step(phase4.upgrade)
+        # No code wrote such rows, but the migration must not lose them.
+        conn.exec_driver_sql(
+            "INSERT INTO detections (id, farmer_phone, image_url, image_media_type, "
+            "predicted_class, confidence, severity, channel, created_at) VALUES "
+            "('d1', '+923001234567', 'x', 'image/jpeg', 'Rust', 0.9, 'awful', 'web', "
+            "'2026-12-01 10:00:00.000000')"
+        )
+        before = columns(conn, "detections"), indexes(conn, "detections"), farmer_link()
+
+        for _ in range(2):   # up, down, and up again
+            step(migration.upgrade)
+            for model in (Detection, AgentRun):
+                table = model.__table__
+                assert columns(conn, table.name) == {c.name for c in table.columns}
+                assert indexes(conn, table.name) == {i.name for i in table.indexes}
+                assert checks(conn, table.name) == model_checks(table.name)
+            assert farmer_link() == []
+            assert conn.exec_driver_sql(
+                "SELECT request_key, disease_name, confidence, severity FROM detections"
+            ).all() == [("old:d1", "Rust", None, None)]
+
+            # One diagnosis per message, and only known words.
+            add = ("INSERT INTO detections (id, request_key, farmer_phone, channel, confidence, "
+                   "created_at) VALUES ('{0}', '{1}', '+92333', 'web', '{2}', '2026-12-01')")
+            for values in (("d2", "old:d1", "low"), ("d2", "k", "0.9")):
+                with pytest.raises(sa.exc.IntegrityError):
+                    with conn.begin_nested():
+                        conn.exec_driver_sql(add.format(*values))
+            conn.exec_driver_sql(add.format("d3", "new", "low"))   # not registered
+
+            step(migration.downgrade)
+            assert (columns(conn, "detections"), indexes(conn, "detections"), farmer_link()) == before
+            assert "agent_runs" not in sa.inspect(conn).get_table_names()
+            assert conn.exec_driver_sql("SELECT id, predicted_class FROM detections").all() == [
+                ("d1", "Rust")
+            ]
+
+
 def test_old_downgrades_name_what_they_drop():
     """m15: a downgrade cannot drop a constraint it does not name."""
     source = (ROOT / "alembic/versions/cec474569e17_add_indexes_and_detections_table.py").read_text()
@@ -250,6 +317,8 @@ def test_every_migration_runs_both_ways_on_an_empty_postgres_database():
     alembic("downgrade", "base")
     alembic("upgrade", "head")
     alembic("downgrade", "base")
+    alembic("upgrade", "head")
+    alembic("downgrade", PHASE5_REVISION)
     alembic("upgrade", "head")
     alembic("downgrade", "3b8f6d2a9c41")
     alembic("upgrade", "head")

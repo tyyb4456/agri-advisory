@@ -1,99 +1,88 @@
 # 🌾 Agri Advisory System — Punjab, Pakistan
 
-An AI-powered agricultural advisory platform for smallholder farmers in Punjab. Farmers send WhatsApp photos of their crops and receive disease diagnoses and treatment advice in Urdu within 30 seconds. Extension workers follow farmers, fields and advisories across the district from a React dashboard.
+The backend of an AI advisory service for smallholder farmers in Punjab. Farmers write on WhatsApp in Urdu or English, send crop photos and share their field's location. They get an answer about the problem and the general kind of treatment. Extension workers can read farmers, fields and advisories through a REST API.
+
+What it does **not** do:
+
+- It gives no product names, doses or mixing rates. The agent is told to send those questions to the product label or an extension worker.
+- It has no satellite data and no field health score.
+- It has no knowledge base. The advice comes from the Gemini model and can be wrong.
+- It cannot listen to voice notes. The farmer gets a short explanation.
+- It has no website. This repository holds only the API and its workers.
 
 ---
 
 ## Table of Contents
 
-- [System Overview](#system-overview)
 - [Architecture](#architecture)
+- [How a Message Is Answered](#how-a-message-is-answered)
 - [Tech Stack](#tech-stack)
 - [Prerequisites](#prerequisites)
 - [Project Structure](#project-structure)
 - [Local Setup](#local-setup)
-  - [1. Clone the Repository](#1-clone-the-repository)
-  - [Run with Docker](#run-with-docker)
-  - [2. Backend Setup](#2-backend-setup)
-  - [3. Database Setup](#3-database-setup)
-  - [4. Run Celery Workers](#4-run-celery-workers)
-  - [5. Frontend — Agri Dashboard](#5-frontend--agri-dashboard)
-  - [6. Frontend — Farmer Portal](#6-frontend--farmer-portal)
 - [Environment Variables](#environment-variables)
 - [API Reference](#api-reference)
 - [WhatsApp Webhook Setup](#whatsapp-webhook-setup)
-- [How the AI Pipeline Works](#how-the-ai-pipeline-works)
-- [Build Phases](#build-phases)
-
----
-
-## System Overview
-
-The system has four independent processing tracks:
-
-| Track | Description | Latency |
-|---|---|---|
-| **WhatsApp photo inference** | Farmer sends image → disease diagnosis → reply | < 30s |
-| **Conversational advisory** | LangChain tool-calling agent (create_agent) + Gemini | 10–30s |
-| **Scheduled batch jobs** | Cleanup of stuck requests and old photos, weekly reports | Every 10 min / Nightly / Weekly |
-| **REST API** | Serves the React dashboard for extension workers | < 200ms |
+- [Cost and Speed](#cost-and-speed)
+- [Tests](#tests)
 
 ---
 
 ## Architecture
 
 ```
-WhatsApp Cloud API
-       │
-       ▼
-FastAPI Webhook Handler
-       │
-       └─── Celery Task Queue (Redis broker)
-                   │
-                   ▼
-        LangChain create_agent (reasoning + tool loop)
-        ┌─────────────────────────────────────┐
-        │ get_farmer_profile                  │
-        │ analyze_crop_photo    ← Gemini Vision│
-        │ get_weather           ← Open-Meteo   │
-        │ save_farmer_profile   ← onboarding   │
-        │ save_field_location                  │
-        └─────────────────────────────────────┘
-                   │
-                   ▼
-        PostgreSQL (farmers, fields, advisory_requests)
-                   │
-                   ▼
-        WhatsApp reply to farmer
+WhatsApp Cloud API ──► FastAPI webhook ──► PostgreSQL (whatsapp_messages: each farmer's queue)
+                                    │
+                                    └────► Redis (Celery broker) ──► Celery worker
+                                                                          │
+        ┌─────────────────────────────────────────────────────────────────┘
+        ▼
+  1. save a shared location        code
+  2. analyse an attached photo     code + Gemini, checked, saved in detections
+  3. write the answer              Gemini agent with two tools:
+        │                            get_weather           (Open-Meteo)
+        │                            save_farmer_profile   (registration and changes)
+        ▼
+  WhatsApp reply (saved before it is sent)
 
-Celery Beat (Scheduled)
-  ├── Every 10 min: cleanup_stuck_advisories
-  ├── Nightly: purge_stale_image_blobs
-  └── Weekly:  generate_weekly_farmer_reports (Sunday 8am PKT)
-
-React Frontends
-  ├── agri-dashboard (port 3000) — Extension workers
-  └── farmer-portal  (port 3001) — Farmer registration + disease scan
+Celery Beat
+  ├── every 10 minutes: cleanup_stuck_advisories
+  ├── every night:      purge_stale_image_blobs (3:00 in Pakistan)
+  └── every Sunday:     generate_weekly_farmer_reports (8:00 in Pakistan)
 ```
+
+Most weekly reports are refused by WhatsApp today: outside 24 hours after a farmer's last message, Meta only accepts approved templates, and there is none yet.
+
+---
+
+## How a Message Is Answered
+
+One farmer's messages are answered one at a time, in the order they were written. Every message ends in one reply or a recorded failure.
+
+- **Photo:** always analysed before the agent runs. The result must have the right form and may not contain a dose, a percentage or a known product, or it is refused. It is saved in the `detections` table; the WhatsApp photo is never stored. A retry uses the saved result again.
+- **Unusable photo** (dead link, not a photo, no valid diagnosis): the farmer is asked for a new one.
+- **Location:** always saved on the farmer's field. If they are not registered yet, it is used when they register.
+- **New farmer:** the agent asks for name, district and crop in the chat and saves the profile.
+- **Farmer text is data:** names, villages and messages are sent to the model as JSON values, never as part of its instructions.
+- **Temporary errors** are tried again, up to 4 times. Then the farmer gets an apology.
+
+The last 20 exchanges with each phone number are kept in Redis for 7 days.
+
+A web question or photo scan (`POST /advisory/`, `POST /detections/scan`) goes through the same agent. An uploaded photo is kept only until it is answered.
+
+The API still returns `ndvi_score` and `health_status` for older clients. They are always `null` and `unknown`.
 
 ---
 
 ## Tech Stack
 
-**Backend**
-- [FastAPI](https://fastapi.tiangolo.com/) — async REST API
-- [SQLAlchemy](https://www.sqlalchemy.org/) (async) + [PostgreSQL](https://www.postgresql.org/)
-- [Alembic](https://alembic.sqlalchemy.org/) — database migrations
-- [Celery](https://docs.celeryq.dev/) + [Redis](https://redis.io/) — task queue, beat scheduler, and conversation memory
-- [LangChain agents](https://docs.langchain.com/oss/python/langchain/agents) — tool-calling agent runtime on [LangGraph](https://langchain-ai.github.io/langgraph/)
-- [Google Gemini 2.5 Flash](https://ai.google.dev/) — vision + text LLM
-- [Open-Meteo](https://open-meteo.com/) — free weather API (no key required)
-
-**Frontend**
-- [React 19](https://react.dev/) + [Vite 8](https://vite.dev/)
-- [Tailwind CSS v4](https://tailwindcss.com/)
-- [React Leaflet](https://react-leaflet.js.org/) — interactive field maps
-- [Axios](https://axios-http.com/)
+- [FastAPI](https://fastapi.tiangolo.com/): REST API
+- [SQLAlchemy](https://www.sqlalchemy.org/) and [PostgreSQL](https://www.postgresql.org/), with [Alembic](https://alembic.sqlalchemy.org/) migrations
+- [Celery](https://docs.celeryq.dev/) and [Redis](https://redis.io/): queue, scheduler, chat history, limits and locks
+- [LangChain `create_agent`](https://docs.langchain.com/oss/python/langchain/agents), which runs on LangGraph
+- [Google Gemini](https://ai.google.dev/): `gemini-4-hydrogen` by default, for photos and answers (`GEMINI_MODEL`)
+- [Open-Meteo](https://open-meteo.com/): weather, no key needed
+- [Sentry](https://sentry.io/): error tracking, off by default
 
 ---
 
@@ -103,7 +92,6 @@ Make sure you have the following installed:
 
 - **[Docker](https://www.docker.com/)** with Compose, or Postgres 17 and Redis 7.4 of your own
 - **Python 3.12+** and **[uv](https://docs.astral.sh/uv/)**
-- **Node.js 20+** and **npm**
 - A **Google AI Studio** API key (for Gemini)
 - *(Optional)* A **WhatsApp Business Cloud API** token and phone number ID for live WhatsApp messaging
 
@@ -112,40 +100,55 @@ Make sure you have the following installed:
 ## Project Structure
 
 ```
-agri_advisory/
+agri-advisory/
 ├── app/
-│   ├── main.py                    # FastAPI app factory
-│   ├── api/v1/
-│   │   ├── auth.py                # JWT register/login
-│   │   ├── farmers.py             # Farmer CRUD
-│   │   ├── fields.py              # Field registration
-│   │   ├── dashboard.py           # Stats, maps, farmer detail
-│   │   ├── detections.py          # Direct image upload scan
-│   │   └── webhooks.py            # WhatsApp webhook receiver
-│   ├── core/
-│   │   ├── config.py              # Pydantic settings
-│   │   ├── security.py            # JWT + bcrypt
-│   │   └── dependencies.py        # DB session, auth, Redis
+│   ├── main.py                    # The FastAPI app, /health and /ready
+│   ├── add_admin.py               # Command: create or reset an admin
+│   ├── manage_user.py             # Command: disable, enable, role, logout
+│   ├── api/
+│   │   ├── queueing.py            # Limits and queue for web questions
+│   │   └── routes/
+│   │       ├── auth.py            # Login, logout, create users
+│   │       ├── farmers.py         # Farmers
+│   │       ├── fields.py          # Fields
+│   │       ├── advisory.py        # Questions, history and answers
+│   │       ├── detections.py      # Photo upload
+│   │       ├── dashboard.py       # Lists and numbers for extension workers
+│   │       └── webhooks.py        # WhatsApp webhook
+│   ├── core/                      # Settings, security, limits, logs, health checks
 │   ├── services/
-│   │   ├── advisory_agent.py      # Tool-calling conversational agent
-│   │   ├── satellite.py           # Open-Meteo weather and forecast
-│   │   └── whatsapp.py            # WhatsApp Cloud API client
+│   │   ├── agent/
+│   │   │   ├── runner.py          # One turn, start here
+│   │   │   ├── llm.py             # The Gemini models
+│   │   │   ├── vision.py          # Photo analysis and its checks
+│   │   │   ├── prompts.py         # What the agent is told
+│   │   │   ├── tools.py           # get_weather, save_farmer_profile
+│   │   │   ├── profile.py         # Profile and location in the database
+│   │   │   ├── memory.py          # Chat history in Redis
+│   │   │   └── metrics.py         # Calls, tokens and time
+│   │   ├── media.py               # Safe download of WhatsApp photos
+│   │   ├── images.py              # Checks that a file is a photo
+│   │   ├── locks.py               # One worker per farmer
+│   │   ├── satellite.py           # Open-Meteo weather (there is no satellite data)
+│   │   ├── usage.py               # Limits per farmer and per day
+│   │   └── whatsapp.py            # Sends messages, reads webhooks
 │   ├── tasks/
-│   │   ├── celery_app.py          # Celery + Beat config
-│   │   ├── advisory_tasks.py      # Async advisory generation
-│   │   └── report_tasks.py        # Weekly farmer summaries
-│   ├── models/                    # SQLAlchemy ORM models
-│   └── schemas/                   # Pydantic request/response schemas
-├── agri-dashboard/                # React dashboard (extension workers)
-├── farmer-portal/                 # React portal (farmer registration + scan)
-├── alembic/                       # DB migrations
+│   │   ├── celery_app.py          # Celery and Beat settings
+│   │   ├── advisory_tasks.py      # Answers messages, cleans up
+│   │   └── report_tasks.py        # Weekly reports
+│   ├── models/                    # Database tables
+│   └── schemas/                   # Request and response formats
+├── alembic/                       # Database migrations
+├── tests/
 ├── scripts/check_stack.sh         # Builds and runs the whole stack as a check
+├── .github/workflows/tests.yml    # CI
 ├── Dockerfile
 ├── docker-compose.yml             # Production settings
 ├── docker-compose.dev.yml         # Added for development
-├── pyproject.toml, uv.lock        # The Python packages
-└── .env                           # ← you create this
+└── pyproject.toml, uv.lock        # The Python packages
 ```
+
+You create `.env` yourself.
 
 ---
 
@@ -154,7 +157,7 @@ agri_advisory/
 ### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/your-username/agri-advisory.git
+git clone https://github.com/tyyb4456/agri-advisory.git
 cd agri-advisory
 ```
 
@@ -249,49 +252,21 @@ uv run python -m app.manage_user logout worker@example.com
 
 ### 4. Run Celery Workers
 
-Open two additional terminal tabs :
+Open two more terminals:
 
-**Tab 1 — Advisory + default worker:**
+**Terminal 1, the worker:**
 
 ```bash
 uv run celery -A app.tasks.celery_app worker --loglevel=info -Q advisory,default --pool=solo
 ```
 
-**Tab 2 — Celery Beat scheduler** (for nightly/weekly jobs):
+**Terminal 2, the scheduler:**
 
 ```bash
 uv run celery -A app.tasks.celery_app beat --loglevel=info
 ```
 
 > **Note:** `--pool=solo` is recommended for local development on Windows. On Linux/macOS you can use the default prefork pool.
-
----
-
-### 5. Frontend — Agri Dashboard
-
-The dashboard is for extension workers (login required).
-
-```bash
-cd agri-dashboard
-npm install
-npm run dev
-```
-
-Open `http://localhost:3000`. Log in with the admin user you created above.
-
----
-
-### 6. Frontend — Farmer Portal
-
-The portal is for farmer self-registration and crop disease scanning. It has no login, so anyone who knows a phone number can use that farmer's data. Its endpoints return 404 unless you set `FARMER_PORTAL_ENABLED=true`. Do that only on your own machine, never on a server others can reach.
-
-```bash
-cd farmer-portal
-npm install
-npm run dev
-```
-
-Open `http://localhost:3001`.
 
 ---
 
@@ -311,6 +286,10 @@ ACCESS_TOKEN_MINUTES=480          # how long a login lasts
 
 # ── Google Gemini (required for AI advisory) ──────────────────
 GOOGLE_API_KEY=your-google-ai-studio-api-key
+# Optional. The model must accept images and tools.
+GEMINI_MODEL=gemini-4-hydrogen
+# Optional: low, medium, high or xhigh. Blank is Google's default; low is the fastest.
+GEMINI_THINKING_LEVEL=
 
 # ── Redis ─────────────────────────────────────────────────────
 REDIS_URL=redis://localhost:6379/0
@@ -333,7 +312,9 @@ WHATSAPP_APP_SECRET=your-meta-app-secret   # without it, every incoming message 
 POSTGRES_PASSWORD=
 REDIS_PASSWORD=
 
-# ── Farmer portal (no login: local use only) ──────────────────
+# ── Portal endpoints (no login: local use only) ───────────────
+# Anyone who knows a phone number can use that farmer's data. Never turn this on
+# where others can reach the API.
 FARMER_PORTAL_ENABLED=false
 
 # ── Limits ────────────────────────────────────────────────────
@@ -372,13 +353,15 @@ DEBUG=False
 4. Copy the Phone Number ID → `WHATSAPP_PHONE_NUMBER_ID`
 5. Copy **App settings → Basic → App secret** → `WHATSAPP_APP_SECRET`
 
-> Without WhatsApp credentials, the advisory pipeline still works fully — it just won't send replies back to WhatsApp. You can test it locally through the Farmer Portal's **Disease Scan** tab (with `FARMER_PORTAL_ENABLED=true`) and the dashboard.
+> Without WhatsApp credentials no reply can be sent. You can still try the agent on your own machine through the portal endpoints below, with `FARMER_PORTAL_ENABLED=true`.
 
 ---
 
 ## API Reference
 
-All routes are prefixed with `/api/v1`. Interactive docs (only with `ENVIRONMENT=development`): `http://localhost:8000/docs`
+All routes below start with `/api/v1`. `/health` and `/ready` do not, and need no login.
+
+**Extension Worker** endpoints are open to admins too. Interactive docs (only with `ENVIRONMENT=development`): `http://localhost:8000/docs`
 
 **Portal** endpoints have no login and return 404 unless `FARMER_PORTAL_ENABLED=true`.
 
@@ -394,7 +377,10 @@ Phone numbers may be sent in any common form (`+92 300-123 4567`, `03001234567`)
 | `GET` | `/farmers/check` | Portal | Check if a phone number is registered |
 | `GET` | `/farmers/{phone}` | Extension Worker | Get farmer by phone number |
 | `DELETE` | `/farmers/{phone}` | Admin | Deactivate a farmer and close their fields (history is kept; they may register again) |
+| `GET` | `/farmers/` | Extension Worker | Active farmers, paginated |
 | `POST` | `/fields/` | Portal | Register a field |
+| `GET` | `/fields/{id}` | Extension Worker | One field |
+| `DELETE` | `/fields/{id}` | Extension Worker | Close a field |
 | `GET` | `/fields/farmer/{phone}` | Extension Worker | List fields for a farmer |
 | `GET` | `/dashboard/stats` | Extension Worker | Summary stat cards |
 | `GET` | `/dashboard/farmers` | Extension Worker | Active farmers, paginated with `limit`/`offset` (health is always `unknown`) |
@@ -402,11 +388,10 @@ Phone numbers may be sent in any common form (`+92 300-123 4567`, `03001234567`)
 | `GET` | `/dashboard/field-health` | Extension Worker | Map data for all fields (health is always `unknown`) |
 | `GET` | `/dashboard/advisories/recent` | Extension Worker | Recent advisory feed |
 | `POST` | `/advisory/` | Portal | Submit a text question |
-| `GET` | `/advisory/status/{id}` | Portal | Poll a question's result |
+| `GET` | `/advisory/` | Extension Worker | All advisories, with filters |
 | `GET` | `/advisory/farmer/{phone}` | Portal | A farmer's advisory history |
-| `GET` | `/advisory/farmer/{phone}/{id}` | Portal | One advisory in full |
-| `POST` | `/detections/scan` | Portal | Upload crop image for analysis |
-| `GET` | `/detections/scan/{id}` | Portal | Poll scan result |
+| `GET` | `/advisory/farmer/{phone}/{id}` | Portal | One advisory in full. Also for polling: wait until `status` is `completed` or `failed` |
+| `POST` | `/detections/scan` | Portal | Upload a crop photo for analysis |
 | `POST` | `/webhooks/webhook` | Meta signature | Incoming WhatsApp messages |
 | `GET` | `/webhooks/webhook` | Verify token | Webhook verification |
 
@@ -422,7 +407,7 @@ curl -X POST http://localhost:8000/api/v1/detections/scan \
 **Example: poll for the result**
 
 ```bash
-curl http://localhost:8000/api/v1/detections/scan/<advisory_id>
+curl http://localhost:8000/api/v1/advisory/farmer/+923001234567/<id>
 ```
 
 The webhook only accepts messages signed with the Meta app secret. `tests/fakes.py` shows how a signed message is built.
@@ -445,47 +430,27 @@ Then in the Meta Developer Console:
 
 ---
 
-## How the AI Pipeline Works
+## Cost and Speed
 
-When a farmer sends a WhatsApp message or uploads a photo through the portal, the request is handled by a **LangChain tool-calling agent** (`create_agent`) running on LangGraph:
+Every attempt to answer adds a row to `agent_runs`: model, number of Gemini calls, tokens and time. It holds no phone number, message id or text. For example, per day:
 
-```
-Farmer message (text / photo / location)
-       │
-       ▼
-Agent reads the turn and decides which tools to call
-       │
-       ├── get_farmer_profile            → is this a new farmer?
-       ├── save_farmer_profile           → conversational onboarding
-       ├── analyze_crop_photo            → Gemini Vision JSON diagnosis
-       ├── get_weather                   → Open-Meteo weather + 3-day forecast
-       └── save_field_location           → WhatsApp live location
-       │
-       ▼
-Gemini writes the bilingual Urdu/English reply
+```sql
+SELECT created_at::date AS day, count(*) AS turns, sum(calls) AS calls,
+       sum(input_tokens) AS input_tokens, sum(output_tokens) AS output_tokens,
+       round(avg(total_ms)) AS avg_ms, max(total_ms) AS max_ms
+FROM agent_runs GROUP BY 1 ORDER BY 1 DESC;
 ```
 
-There is no fixed node-by-node graph and no separate onboarding questionnaire. The agent reasons about each message, asks only the questions it still needs, and calls tools to read or write farmer state. Conversation history is stored in Redis per phone number so multi-turn chats work across Celery workers.
-
-The advisory prompt injects structured farmer context (crop type, field size, soil, irrigation) so responses fit the farmer. The agent names the problem and the general treatment type, with basic safety advice. It is told not to give products or doses, and to refer those questions to the product label or an extension worker.
-
-Field health is not measured. The API keeps its NDVI fields for the frontends, but they are always `null`.
+An attempt is stopped after 60 seconds and tried again. If that happens often, try `GEMINI_THINKING_LEVEL=low`.
 
 ---
 
-## Build Phases
+## Tests
 
-The project follows a phased approach:
+```bash
+uv run pytest
+uv run ruff check .
+bash scripts/check_stack.sh     # needs Docker
+```
 
-| Phase | Focus | Status |
-|---|---|---|
-| **Phase 1** | End-to-end: WhatsApp → Celery → inference → reply | ✅ Complete |
-| **Phase 2** | LangChain `create_agent` advisory agent, RAG knowledge base, React dashboard | ✅ Complete |
-| **Phase 3** | Celery Beat, weather integration | ✅ Complete |
-| **Phase 4** | Sentry, Prometheus metrics, structured logging, HTTPS, rate limiting | 🔜 Ongoing |
-
----
-
-## Contributing
-
-Pull requests are welcome. For major changes, please open an issue first.
+The tests use fakes for Gemini, WhatsApp and the weather, and never touch a real database or Redis. So they cannot show whether the advice is right. Check that with real messages when the model or a prompt changes.

@@ -18,10 +18,10 @@ from app.core.config import settings
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.models.whatsapp_message import MessageStatus, WhatsAppMessage
-from app.services import advisory_agent
+from app.services.agent import llm as agent_llm, memory, runner
 from app.tasks import advisory_tasks
 from fakes import FakeQueue, image_bytes
-from test_advisory_failures import FakeLLM, photo_tool_call
+from test_advisory_failures import FakeLLM
 
 PHONE = "+923001234567"
 OTHER = "+923331112222"
@@ -64,7 +64,7 @@ def agent(monkeypatch):
 
     fake = Agent()
     fake.calls, fake.failures = [], []
-    monkeypatch.setattr(advisory_agent, "run_agent_turn", fake)
+    monkeypatch.setattr(runner, "run_agent_turn", fake)
     return fake
 
 
@@ -247,7 +247,7 @@ def test_a_cap_reached_during_retries_closes_the_advisory(
         spend(worker_redis, 1)
         raise ModelAPIError("busy")
 
-    monkeypatch.setattr(advisory_agent, "run_agent_turn", busy)
+    monkeypatch.setattr(runner, "run_agent_turn", busy)
     write("text")
     assert [text for _, text in sent] == [notice("farmer_day")]
     with Session(engine) as db:
@@ -264,23 +264,25 @@ def test_voice_notes_need_no_gemini(limits, write, agent, sent):
 
 @pytest.fixture
 def quiet_history(monkeypatch):
-    monkeypatch.setattr(advisory_agent, "load_history", lambda phone: [])
-    monkeypatch.setattr(advisory_agent, "save_history", lambda *exchange: None)
+    monkeypatch.setattr(memory, "load_history", lambda phone: [])
+    monkeypatch.setattr(memory, "save_history", lambda *exchange: None)
 
 
 @pytest.mark.parametrize("channel", ["whatsapp", "web"])
 def test_every_gemini_call_is_counted_including_the_photo(
-    engine, quiet_history, worker_redis, monkeypatch, channel
+    engine, quiet_history, worker_redis, gemini, channel
 ):
     from app.core.time import utcnow
     from app.services import usage
 
-    llm = FakeLLM(script=[photo_tool_call(), AIMessage(content="{}"), AIMessage(content="ok")], calls=[])
-    monkeypatch.setattr(advisory_agent, "llm", llm)
+    weather = AIMessage(content="", tool_calls=[{"name": "get_weather", "args": {}, "id": "1"}])
+    gemini.replies = [weather, "ok"]
     photo = base64.b64encode(image_bytes()).decode()
-    assert advisory_agent.run_agent_turn(PHONE, image_b64=photo, channel=channel) == "ok"
+    assert runner.run_agent_turn(
+        phone=PHONE, request_key="k", image_b64=photo, channel=channel
+    ) == "ok"
 
-    assert len(llm.calls) == 3
+    assert (len(gemini.photo_calls), len(gemini.agent_calls)) == (1, 2)
     assert worker_redis.get(usage.total_key(utcnow())) == "3"
     assert worker_redis.get(usage.farmer_key(channel, PHONE, utcnow())) == "3"
 
@@ -289,9 +291,10 @@ def test_failed_calls_are_counted(engine, quiet_history, worker_redis, monkeypat
     from app.core.time import utcnow
     from app.services import usage
 
-    monkeypatch.setattr(advisory_agent, "llm", FakeLLM(script=[ModelAPIError("busy")], calls=[]))
+    llm = FakeLLM(script=[ModelAPIError("busy")], calls=[])
+    monkeypatch.setattr(agent_llm, "agent_model", lambda: llm)
     with pytest.raises(ModelAPIError):
-        advisory_agent.run_agent_turn(PHONE, text="hi")
+        runner.run_agent_turn(phone=PHONE, request_key="k", text="hi")
     assert worker_redis.get(usage.total_key(utcnow())) == "1"
 
 
@@ -303,10 +306,23 @@ def test_gemini_is_not_called_when_calls_cannot_be_counted(
 
     monkeypatch.setattr(worker_redis, "eval", down)
     llm = FakeLLM(script=[AIMessage(content="ok")], calls=[])
-    monkeypatch.setattr(advisory_agent, "llm", llm)
+    monkeypatch.setattr(agent_llm, "agent_model", lambda: llm)
     with pytest.raises(RedisDown):
-        advisory_agent.run_agent_turn(PHONE, text="hi")
+        runner.run_agent_turn(phone=PHONE, request_key="k", text="hi")
     assert llm.calls == []
+
+
+def test_a_photo_is_not_analysed_when_calls_cannot_be_counted(
+    engine, worker_redis, monkeypatch, gemini
+):
+    def down(*args):
+        raise RedisDown("down")
+
+    monkeypatch.setattr(worker_redis, "eval", down)
+    photo = base64.b64encode(image_bytes()).decode()
+    with pytest.raises(RedisDown):
+        runner.run_agent_turn(phone=PHONE, request_key="k", image_b64=photo)
+    assert gemini.photo_calls == gemini.agent_calls == []
 
 
 def test_a_message_waits_while_redis_is_down(limits, write, agent, sent, worker_redis, monkeypatch):

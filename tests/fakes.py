@@ -230,3 +230,77 @@ class SqlLog:
         from sqlalchemy.engine import Engine
 
         event.remove(Engine, "before_cursor_execute", self._record)
+
+
+# ── Phase 7 helpers ───────────────────────────────────────────
+
+GRAPH_PHOTO = "https://graph.facebook.com/v25.0/123"
+MEDIA_PHOTO = "https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=1"
+
+RUST = {
+    "shows_plant": True,
+    "has_disease": True,
+    "disease_name": "Yellow rust",
+    "confidence": "high",
+    "severity": "moderate",
+    "symptoms_observed": ["yellow stripes of 2-5 mm on the leaf"],
+    "description": "Yellow stripes along the leaf veins.",
+}
+
+
+class FakeGemini:
+    """
+    Stands in for both Gemini models. `diagnoses` answers calls that contain a
+    photo and `replies` answers the agent. An exception in a list is raised, a
+    dict is sent as JSON. An empty list gives a good answer.
+    """
+
+    def __init__(self):
+        from langchain_core.language_models import BaseChatModel
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+
+        self.diagnoses, self.replies = [], []
+        self.photo_calls, self.agent_calls, self.tools = [], [], []
+        self.before_call = lambda: None
+        owner = self
+
+        class Model(BaseChatModel):
+            @property
+            def _llm_type(self):
+                return "fake"
+
+            def bind_tools(self, tools, **kwargs):
+                owner.tools = [tool.name for tool in tools]
+                return self
+
+            def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+                owner.before_call()
+                photo = any(
+                    isinstance(part, dict) and part.get("type") == "image_url"
+                    for message in messages if isinstance(message.content, list)
+                    for part in message.content
+                )
+                (owner.photo_calls if photo else owner.agent_calls).append(messages)
+                script = owner.diagnoses if photo else owner.replies
+                step = script.pop(0) if script else (RUST if photo else "answer")
+                if isinstance(step, BaseException):
+                    raise step
+                if isinstance(step, dict):
+                    step = json.dumps(step)
+                if isinstance(step, str):
+                    step = AIMessage(content=step, usage_metadata={
+                        "input_tokens": 100, "output_tokens": 10, "total_tokens": 110,
+                    })
+                return ChatResult(generations=[ChatGeneration(message=step)])
+
+        self.model = Model()
+
+    def system_prompt(self) -> str:
+        """The system prompt of the last agent call."""
+        return self.agent_calls[-1][0].content
+
+    def turn(self) -> dict:
+        """The JSON the agent got as the last message from the farmer."""
+        human = [m for m in self.agent_calls[-1] if m.type == "human"]
+        return json.loads(human[-1].content)

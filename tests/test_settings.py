@@ -172,3 +172,36 @@ def test_limit_defaults(make):
     config = make()
     assert (config.PHONE_MESSAGES_PER_HOUR, config.GEMINI_DAILY_CALLS_PER_FARMER,
             config.GEMINI_DAILY_CALLS_TOTAL) == (20, 100, 1000)
+
+
+# ── Gemini ────────────────────────────────────────────────────
+
+def test_the_model_name_is_a_setting(make):
+    assert make().GEMINI_MODEL == "gemini-4-hydrogen"
+    assert make().GEMINI_THINKING_LEVEL == ""
+    assert make(GEMINI_MODEL=" gemini-4-neon ").GEMINI_MODEL == "gemini-4-neon"
+
+
+@pytest.mark.parametrize("values", [
+    {"GEMINI_MODEL": ""}, {"GEMINI_MODEL": "gpt-9"}, {"GEMINI_MODEL": "google_genai:gemini-4-neon"},
+    {"GEMINI_THINKING_LEVEL": "minimal"},
+])
+def test_a_wrong_model_setting_stops_the_app(make, values):
+    with pytest.raises(ValidationError):
+        make(**values)
+
+
+@pytest.mark.parametrize("level", ["", "low"])
+def test_the_settings_reach_both_models(monkeypatch, level):
+    from app.core.config import settings
+    from app.services.agent import llm
+
+    monkeypatch.setattr(settings, "GEMINI_MODEL", "gemini-4-neon")
+    monkeypatch.setattr(settings, "GEMINI_THINKING_LEVEL", level)
+    for make_model in (llm.agent_model, llm.vision_model):
+        make_model.cache_clear()
+        model = make_model()
+        make_model.cache_clear()
+        assert model.model.removeprefix("models/") == "gemini-4-neon"
+        assert (model.thinking_level or "") == level
+        assert model.google_api_key.get_secret_value() == "test-key"

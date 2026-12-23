@@ -80,7 +80,7 @@ for _ in $(seq 30); do
 done
 [ "${done:-}" = 1 ]; ok "the worker ran a job from the queue"
 
-dc exec -T celery-worker python -c "from app.services import advisory_agent"
+dc exec -T celery-worker python -c "from app.services.agent import runner"
 ok "the agent and its weather cache load without root"
 
 curl -s "$url/api/v1/farmers/+923001234567" >/dev/null

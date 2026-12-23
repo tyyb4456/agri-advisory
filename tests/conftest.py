@@ -19,6 +19,8 @@ os.environ.update(
     GEMINI_DAILY_CALLS_PER_FARMER="100",
     GEMINI_DAILY_CALLS_TOTAL="1000",
     GOOGLE_API_KEY="test-key",
+    GEMINI_MODEL="gemini-4-hydrogen",
+    GEMINI_THINKING_LEVEL="",
     WHATSAPP_TOKEN="",
     WHATSAPP_PHONE_NUMBER_ID="",
     WHATSAPP_VERIFY_TOKEN="test-verify",
@@ -37,7 +39,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import NullPool
 
-from fakes import FakeAsyncRedis, FakeRedis
+from fakes import FakeAsyncRedis, FakeGemini, FakeRedis
 
 
 @compiles(JSONB, "sqlite")
@@ -68,12 +70,12 @@ def redis():
 @pytest.fixture(autouse=True)
 def worker_redis(monkeypatch):
     """The workers' Redis, for the farmer lock and the counters. Never the real one."""
-    from app.services import advisory_agent
+    from app.services.agent import memory
     from app.tasks import advisory_tasks
 
     fake = FakeRedis()
     monkeypatch.setattr(advisory_tasks, "redis_client", fake)
-    monkeypatch.setattr(advisory_agent, "redis_client", fake)
+    monkeypatch.setattr(memory, "redis_client", fake)
     return fake
 
 
@@ -118,3 +120,14 @@ def sent(monkeypatch):
 
     monkeypatch.setattr(advisory_tasks, "send_whatsapp_sync", fake_send)
     return messages
+
+
+@pytest.fixture
+def gemini(monkeypatch):
+    """Both Gemini models, faked. See FakeGemini."""
+    from app.services.agent import llm
+
+    fake = FakeGemini()
+    monkeypatch.setattr(llm, "agent_model", lambda: fake.model)
+    monkeypatch.setattr(llm, "vision_model", lambda: fake.model)
+    return fake

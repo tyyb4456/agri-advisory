@@ -1,19 +1,17 @@
 """M1: an LLM failure must be retried and reported, never saved as an answer.
 
 process_advisory_request now handles web advisories only. The same rules for
-WhatsApp messages, including the apology, are in test_message_flow.py.
+WhatsApp messages, including the apology, are in test_message_flow.py. Photos are
+in test_agent_turn.py.
 """
 
-import base64
 import uuid
 from datetime import UTC, datetime, timedelta
 
-import httpx
 import pytest
 from langchain_core.exceptions import (
     ModelAPIError,
     ModelAuthenticationError,
-    ModelInvalidRequestError,
 )
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
@@ -22,9 +20,8 @@ from sqlalchemy.orm import Session
 
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
-from app.services import advisory_agent
+from app.services.agent import llm as agent_llm, memory, runner
 from app.tasks import advisory_tasks
-from fakes import image_bytes
 
 PHONE = "+923001234567"
 PHOTO = "cGhvdG8="
@@ -51,22 +48,12 @@ class FakeLLM(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=step)])
 
 
-def photo_tool_call():
-    return AIMessage(
-        content="",
-        tool_calls=[{"name": "analyze_crop_photo", "args": {}, "id": "call-1"}],
-    )
-
-
 @pytest.fixture
 def history(monkeypatch):
     saved = []
-    monkeypatch.setattr(advisory_agent, "load_history", lambda phone: [])
+    monkeypatch.setattr(memory, "load_history", lambda phone: [])
     monkeypatch.setattr(
-        advisory_agent, "save_history", lambda *exchange: saved.append(exchange)
-    )
-    monkeypatch.setattr(
-        advisory_agent, "_load_pending_location", lambda phone: (None, None)
+        memory, "save_history", lambda *exchange: saved.append(exchange)
     )
     return saved
 
@@ -75,7 +62,8 @@ def history(monkeypatch):
 def use_llm(monkeypatch, history):
     def _use(*script):
         llm = FakeLLM(script=list(script), calls=[])
-        monkeypatch.setattr(advisory_agent, "llm", llm)
+        monkeypatch.setattr(agent_llm, "agent_model", lambda: llm)
+        monkeypatch.setattr(agent_llm, "vision_model", lambda: llm)
         return llm
 
     return _use
@@ -241,65 +229,17 @@ def test_returning_to_pending_protects_row_from_cleanup(engine, make_advisory, l
 
 def test_empty_reply_is_an_error(engine, use_llm, history):
     use_llm(AIMessage(content=""))
-    with pytest.raises(advisory_agent.EmptyAgentReply):
-        advisory_agent.run_agent_turn(PHONE, text="hello")
+    with pytest.raises(runner.EmptyAgentReply):
+        runner.run_agent_turn(phone=PHONE, request_key="web:1", text="hello")
     assert history == []
-
-
-def test_vision_outage_propagates_out_of_the_agent(engine, use_llm, history):
-    use_llm(photo_tool_call(), ModelAPIError("503"))
-    with pytest.raises(ModelAPIError):
-        advisory_agent.run_agent_turn(PHONE, image_b64=PHOTO)
-    assert history == []
-
-
-def test_unreadable_photo_asks_farmer_to_resend(engine, use_llm):
-    llm = use_llm(
-        photo_tool_call(),
-        ModelInvalidRequestError("bad image"),
-        AIMessage(content="Please resend the photo."),
-    )
-    # A real photo: anything else is refused before the model sees it.
-    photo = base64.b64encode(image_bytes("JPEG")).decode()
-    reply = advisory_agent.run_agent_turn(PHONE, image_b64=photo)
-
-    assert reply == "Please resend the photo."
-    assert "resend" in llm.calls[-1][-1].content
-
-
-def _http_error(status):
-    request = httpx.Request("GET", "https://graph.facebook.com/v25.0/123")
-    return httpx.HTTPStatusError(
-        str(status), request=request, response=httpx.Response(status, request=request)
-    )
-
-
-@pytest.mark.parametrize(
-    "error", [_http_error(503), _http_error(429), httpx.ConnectTimeout("slow")]
-)
-def test_temporary_download_failure_propagates(engine, use_llm, monkeypatch, error):
-    def fail(*args):
-        raise error
-
-    monkeypatch.setattr(advisory_agent, "_fetch_image_bytes", fail)
-    use_llm(photo_tool_call())
-    with pytest.raises(type(error)):
-        advisory_agent.run_agent_turn(PHONE, image_url="https://graph.facebook.com/v25.0/123")
-
-
-def test_dead_photo_link_asks_farmer_to_resend(engine, use_llm, monkeypatch):
-    def fail(*args):
-        raise _http_error(404)
-
-    monkeypatch.setattr(advisory_agent, "_fetch_image_bytes", fail)
-    llm = use_llm(photo_tool_call(), AIMessage(content="Please resend the photo."))
-    advisory_agent.run_agent_turn(PHONE, image_url="https://graph.facebook.com/v25.0/123")
-
-    assert "resend" in llm.calls[-1][-1].content
 
 
 def test_llm_limits_fit_inside_the_task_time_limit():
+    from app.services import media
     from app.tasks.celery_app import celery_app
 
-    llm = advisory_agent.llm
-    assert llm.timeout * llm.max_retries <= celery_app.conf.task_soft_time_limit
+    limit = celery_app.conf.task_soft_time_limit
+    agent, vision = agent_llm.agent_model(), agent_llm.vision_model()
+    assert agent.timeout * agent.max_retries <= limit
+    # A slow photo must be finished and saved inside one attempt.
+    assert media.MAX_SECONDS + vision.timeout * vision.max_retries < limit

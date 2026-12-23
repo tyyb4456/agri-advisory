@@ -151,7 +151,7 @@ def test_trying_many_phone_numbers_reaches_the_read_limit(caller, portal_on):
 
 def test_polling_a_scan_is_limited(caller, portal_on):
     c = caller("203.0.113.9")
-    url = "/api/v1/detections/scan/00000000-0000-0000-0000-0000000000{:02}"
+    url = "/api/v1/advisory/farmer/+923001234567/00000000-0000-0000-0000-0000000000{:02}"
     answers = codes(c.get(url.format(i)) for i in range(61))
     assert answers == [404] * 60 + [429]
 

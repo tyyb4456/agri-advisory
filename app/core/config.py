@@ -7,6 +7,7 @@ start; the error never shows the value, because it may be a secret.
 """
 
 import ipaddress
+import re
 from typing import Annotated, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -57,6 +58,10 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_MINUTES: int = Field(default=480, ge=1)
 
     GOOGLE_API_KEY: str
+    # The model for photos and for answers. It must accept images and tools.
+    GEMINI_MODEL: str = "gemini-4-hydrogen"
+    # How long the model thinks. Blank is Google's default; "low" is the fastest.
+    GEMINI_THINKING_LEVEL: Literal["", "low", "medium", "high", "xhigh"] = ""
     WHATSAPP_TOKEN: str = ""
     WHATSAPP_PHONE_NUMBER_ID: str = ""
     WHATSAPP_VERIFY_TOKEN: str = ""
@@ -98,6 +103,14 @@ class Settings(BaseSettings):
                 f"must have at least {MIN_SECRET_KEY_LENGTH} characters. Make one with: "
                 f'python -c "import secrets; print(secrets.token_urlsafe(48))"'
             )
+        return value
+
+    @field_validator("GEMINI_MODEL")
+    @classmethod
+    def _check_model(cls, value: str) -> str:
+        value = value.strip()
+        if not re.fullmatch(r"gemini-[a-z0-9.-]+", value):
+            raise ValueError("must be the name of a Gemini model, for example gemini-4-hydrogen")
         return value
 
     @field_validator("SENTRY_DSN")

@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.models.whatsapp_message import MessageStatus, WhatsAppMessage
-from app.services import advisory_agent
+from app.services.agent import runner
 from app.tasks import advisory_tasks
 from fakes import FakeQueue, image_bytes, post_signed, whatsapp_payload
 
@@ -46,7 +46,7 @@ def turns(monkeypatch):
         seen.append(kwargs)
         return "answer"
 
-    monkeypatch.setattr(advisory_agent, "run_agent_turn", fake_turn)
+    monkeypatch.setattr(runner, "run_agent_turn", fake_turn)
     return seen
 
 
@@ -266,7 +266,7 @@ def test_retry_still_runs_when_row_could_not_be_reset(
             raise TimeoutError("slow")
         return "answer"
 
-    monkeypatch.setattr(advisory_agent, "run_agent_turn", flaky_turn)
+    monkeypatch.setattr(runner, "run_agent_turn", flaky_turn)
     monkeypatch.setattr(advisory_tasks, "_set_pending_for_retry", lambda _id: False)
     advisory_tasks.process_advisory_request.apply(args=[add_row()])
 

@@ -15,7 +15,7 @@ from app.core.security import create_access_token
 from app.models.farmer import Farmer
 from app.models.field import Field
 from app.models.user import User, UserRole
-from app.services import advisory_agent
+from app.services.agent import prompts, tools as agent_tools
 
 PHONE = "+923001234567"
 OLD_SCORE = 0.2345
@@ -167,9 +167,9 @@ def test_new_field_keeps_the_same_response_fields(client, field_id, portal_on):
 @pytest.fixture
 def tools(field_id, monkeypatch):
     monkeypatch.setattr(
-        advisory_agent, "get_weather_for_field", lambda lat, lng: dict(WEATHER)
+        agent_tools, "get_weather_for_field", lambda lat, lng: dict(WEATHER)
     )
-    built = advisory_agent._build_tools(PHONE, None, None, None, None, None, lambda: None)
+    built = agent_tools.build_tools(PHONE)
     return {tool.name: tool for tool in built}
 
 
@@ -198,12 +198,6 @@ def test_the_score_columns_are_gone():
     assert not {"ndvi_score", "ndvi_updated_at"} & set(Field.__table__.columns.keys())
 
 
-def test_profile_tool_does_not_return_the_score(tools):
-    profile = tools["get_farmer_profile"].invoke({})
-    assert json.loads(profile)["crop_type"] == "wheat"
-    assert "ndvi" not in profile.lower()
-
-
 def test_no_tool_offers_a_health_score(tools):
     for tool in tools.values():
         text = f"{tool.name} {tool.description}".lower()
@@ -212,6 +206,6 @@ def test_no_tool_offers_a_health_score(tools):
 
 
 def test_prompt_says_there_is_no_health_measurement():
-    prompt = advisory_agent._build_system_prompt(PHONE, None)
+    prompt = prompts.SYSTEM_PROMPT
     assert "no satellite or field health measurement" in prompt
     assert "get_weather_and_field_health" not in prompt

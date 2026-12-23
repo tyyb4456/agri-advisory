@@ -284,7 +284,8 @@ def _prepare_reply(job: _Job) -> tuple[str, int | None] | None:
     """
     from app.models.advisory import AdvisoryStatus
     from app.models.whatsapp_message import MessageStatus
-    from app.services.advisory_agent import is_permanent_error
+    from app.services.agent.llm import is_permanent_error
+    from app.services.agent.profile import save_location
 
     agent_attempts = job.agent_attempts
     error = None
@@ -293,6 +294,9 @@ def _prepare_reply(job: _Job) -> tuple[str, int | None] | None:
         reached = _reached_limit(job)
         if reached is not None:
             limit, seconds = reached
+            if job.kind == "location":
+                # Needs no Gemini, so a limit does not stop it.
+                save_location(job.phone, job.latitude, job.longitude)
             _update_advisory(
                 job.message_id, status=AdvisoryStatus.failed, image_b64=None
             )
@@ -390,11 +394,13 @@ def _send_reply(job: _Job) -> tuple[str, int | None]:
 def _run_agent(job: _Job) -> str:
     """Run one agent turn. Registered farmers also get an advisory row."""
     from app.models.advisory import AdvisoryStatus
-    from app.services.advisory_agent import run_agent_turn
+    from app.services.agent.runner import run_agent_turn
 
-    _open_advisory(job)
+    advisory_id = _open_advisory(job)
     reply = run_agent_turn(
         phone=job.phone,
+        request_key=f"whatsapp:{job.message_id}",
+        advisory_id=advisory_id,
         text=job.text,
         image_url=job.image_url,
         latitude=job.latitude,
@@ -409,10 +415,11 @@ def _run_agent(job: _Job) -> str:
     return reply
 
 
-def _open_advisory(job: _Job):
+def _open_advisory(job: _Job) -> uuid.UUID | None:
     """
     Keep the dashboard's advisory history for registered farmers. Checked when
     the message is handled, so a farmer who registered a moment ago is seen.
+    Returns the id of the row, or None for someone who is not registered.
     """
     from app.models.advisory import AdvisoryRequest, AdvisoryStatus
     from app.models.farmer import Farmer
@@ -424,7 +431,7 @@ def _open_advisory(job: _Job):
             )
         )
         if not registered:
-            return
+            return None
 
         advisory = db.scalar(
             select(AdvisoryRequest).where(AdvisoryRequest.message_id == job.message_id)
@@ -448,6 +455,7 @@ def _open_advisory(job: _Job):
         advisory.status = AdvisoryStatus.processing
         advisory.processing_started_at = job.started
         db.commit()
+        return advisory.id
 
 
 def _update_advisory(message_id: str, **values):
@@ -493,7 +501,8 @@ def process_advisory_request(
     Permanent errors (bad API key, unknown model) skip the retries.
     """
     from app.models.advisory import AdvisoryRequest, AdvisoryStatus
-    from app.services.advisory_agent import is_permanent_error, run_agent_turn
+    from app.services.agent.llm import is_permanent_error
+    from app.services.agent.runner import run_agent_turn
 
     try:
         logger.info(
@@ -525,10 +534,11 @@ def process_advisory_request(
         # agent can take a minute, and the photo was copied out by the claim.
         response = run_agent_turn(
             phone=claim.farmer_phone,
+            request_key=f"web:{claim.id}",
+            advisory_id=claim.id,
             text=claim.query_text,
             image_url=claim.image_url,
             image_b64=claim.image_b64,
-            image_media_type=claim.image_media_type,
             channel="web",
         )
 
@@ -584,7 +594,6 @@ class _Claim:
     query_text: str | None
     image_url: str | None
     image_b64: str | None
-    image_media_type: str | None
 
 
 def _claim_advisory(advisory_id: uuid.UUID, allow_processing: bool = False) -> _Claim | None:
@@ -617,7 +626,6 @@ def _claim_advisory(advisory_id: uuid.UUID, allow_processing: bool = False) -> _
                 AdvisoryRequest.query_text,
                 AdvisoryRequest.image_url,
                 AdvisoryRequest.image_b64,
-                AdvisoryRequest.image_media_type,
             ).where(AdvisoryRequest.id == advisory_id)
         ).one()
     return _Claim(advisory_id, started, *row)

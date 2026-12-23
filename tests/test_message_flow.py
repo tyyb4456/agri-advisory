@@ -15,7 +15,8 @@ from sqlalchemy.orm import Session
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.models.whatsapp_message import MessageStatus, WhatsAppMessage
-from app.services import advisory_agent, locks
+from app.services import locks
+from app.services.agent import runner
 from app.services.whatsapp import SendResult
 from app.tasks import advisory_tasks
 from fakes import FakeQueue, post_signed
@@ -98,7 +99,7 @@ class Agent:
 @pytest.fixture
 def agent(monkeypatch):
     fake = Agent()
-    monkeypatch.setattr(advisory_agent, "run_agent_turn", fake)
+    monkeypatch.setattr(runner, "run_agent_turn", fake)
     return fake
 
 
