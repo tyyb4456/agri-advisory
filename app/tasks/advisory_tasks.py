@@ -9,10 +9,10 @@ import redis as redis_lib
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.core import sync_db
+from app.core import counters, sync_db
 from app.core.config import settings
 from app.core.time import utcnow
-from app.services import locks
+from app.services import locks, usage
 from app.services.whatsapp import send_whatsapp_sync
 from app.tasks.celery_app import celery_app
 
@@ -40,6 +40,9 @@ UNSUPPORTED_REPLY = (
 # time limit (90 s) so a running job never loses it. If a worker dies, it
 # expires on its own.
 LOCK_TTL = 120  # seconds
+
+# Messages the agent answers. Every other kind gets UNSUPPORTED_REPLY.
+AGENT_KINDS = ("text", "image", "location")
 
 MAX_AGENT_ATTEMPTS = 4
 MAX_SEND_ATTEMPTS = 4
@@ -249,6 +252,30 @@ def _save(job: _Job, **values) -> bool:
     return bool(changed)
 
 
+def _reached_limit(job: _Job) -> tuple[usage.Limit, int] | None:
+    """
+    The limit that stops this message, and the seconds until it ends.
+
+    A message is counted once, on its first attempt; retries only look at the
+    counter. The daily Gemini caps are checked on every attempt, because each
+    one calls Gemini again.
+    """
+    key = usage.messages_key("whatsapp", job.phone)
+    if job.agent_attempts == 0:
+        count, seconds = counters.hit(redis_client, key, usage.HOUR)
+    else:
+        count = int(redis_client.get(key) or 0)
+        seconds = max(1, redis_client.ttl(key))
+    if count > settings.PHONE_MESSAGES_PER_HOUR:
+        return usage.Limit.hourly, seconds
+    if job.kind in AGENT_KINDS:
+        now = _now()
+        limit = usage.daily_limit(redis_client, job.phone, "whatsapp", now)
+        if limit is not None:
+            return limit, usage.seconds_left_today(now)
+    return None
+
+
 def _prepare_reply(job: _Job) -> tuple[str, int | None] | None:
     """
     Decide the reply text and save it before anything is sent, so a send retry
@@ -261,35 +288,54 @@ def _prepare_reply(job: _Job) -> tuple[str, int | None] | None:
     agent_attempts = job.agent_attempts
     error = None
 
-    if job.kind not in ("text", "image", "location"):
-        reply_kind, reply_text = "notice", UNSUPPORTED_REPLY
-    else:
-        agent_attempts += 1
-        try:
-            reply_kind, reply_text = "answer", _run_agent(job)
-        except Exception as exc:
-            error = f"agent failed: {exc!r}"[:1000]
-            logger.error(
-                f"Agent failed for message {job.message_id} from {job.phone} "
-                f"(attempt {agent_attempts}/{MAX_AGENT_ATTEMPTS}): {exc!r}"
-            )
-            if not is_permanent_error(exc) and agent_attempts < MAX_AGENT_ATTEMPTS:
-                delay = _retry_delay(agent_attempts)
-                _update_advisory(job.message_id, status=AdvisoryStatus.pending)
-                if not _save(
-                    job,
-                    status=MessageStatus.queued,
-                    agent_attempts=agent_attempts,
-                    next_attempt_at=_now() + timedelta(seconds=delay),
-                    error=error,
-                ):
-                    return "lost", None
-                return "retry", delay
-
+    try:
+        reached = _reached_limit(job)
+        if reached is not None:
+            limit, seconds = reached
             _update_advisory(
                 job.message_id, status=AdvisoryStatus.failed, image_b64=None
             )
-            reply_kind, reply_text = "apology", FAILURE_REPLY
+            error = f"not answered: {limit.value}"
+            if not usage.claim_notice(
+                redis_client, job.phone, limit, job.message_id, seconds, _now()
+            ):
+                saved = _save(
+                    job,
+                    status=MessageStatus.failed,
+                    next_attempt_at=None,
+                    error=f"{error}, the notice was sent before",
+                )
+                return ("done" if saved else "lost"), None
+            reply_kind, reply_text = "notice", usage.NOTICES[limit]
+        elif job.kind not in AGENT_KINDS:
+            reply_kind, reply_text = "notice", UNSUPPORTED_REPLY
+        else:
+            agent_attempts += 1
+            reply_kind, reply_text = "answer", _run_agent(job)
+    except Exception as exc:
+        agent_attempts = job.agent_attempts + 1
+        error = f"agent failed: {exc!r}"[:1000]
+        logger.error(
+            f"Agent failed for message {job.message_id} from {job.phone} "
+            f"(attempt {agent_attempts}/{MAX_AGENT_ATTEMPTS}): {exc!r}"
+        )
+        if not is_permanent_error(exc) and agent_attempts < MAX_AGENT_ATTEMPTS:
+            delay = _retry_delay(agent_attempts)
+            _update_advisory(job.message_id, status=AdvisoryStatus.pending)
+            if not _save(
+                job,
+                status=MessageStatus.queued,
+                agent_attempts=agent_attempts,
+                next_attempt_at=_now() + timedelta(seconds=delay),
+                error=error,
+            ):
+                return "lost", None
+            return "retry", delay
+
+        _update_advisory(
+            job.message_id, status=AdvisoryStatus.failed, image_b64=None
+        )
+        reply_kind, reply_text = "apology", FAILURE_REPLY
 
     values = dict(
         agent_attempts=agent_attempts, reply_kind=reply_kind, reply_text=reply_text
@@ -467,6 +513,13 @@ def process_advisory_request(
             )
             return
 
+        # The cap may have been reached while the question waited in the queue.
+        limit = usage.daily_limit(redis_client, claim.farmer_phone, "web", _now())
+        if limit is not None:
+            _close_web_advisory(claim)
+            logger.warning(f"Advisory {advisory_request_id} not answered: {limit.value}")
+            return {"status": "failed", "request_id": advisory_request_id}
+
         # No database session is open from here until the answer is saved: the
         # agent can take a minute, and the photo was copied out by the claim.
         response = run_agent_turn(
@@ -475,6 +528,7 @@ def process_advisory_request(
             image_url=claim.image_url,
             image_b64=claim.image_b64,
             image_media_type=claim.image_media_type,
+            channel="web",
         )
 
         if not _finish_advisory(claim, response):
@@ -566,6 +620,23 @@ def _claim_advisory(advisory_id: uuid.UUID, allow_processing: bool = False) -> _
             ).where(AdvisoryRequest.id == advisory_id)
         ).one()
     return _Claim(advisory_id, started, *row)
+
+
+def _close_web_advisory(claim: _Claim):
+    """Fail a row that will not be answered, and erase its photo."""
+    from app.models.advisory import AdvisoryRequest, AdvisoryStatus
+
+    with Session(sync_db.engine) as db:
+        db.execute(
+            update(AdvisoryRequest)
+            .where(
+                AdvisoryRequest.id == claim.id,
+                AdvisoryRequest.status == AdvisoryStatus.processing,
+                AdvisoryRequest.processing_started_at == claim.started,
+            )
+            .values(status=AdvisoryStatus.failed, image_b64=None)
+        )
+        db.commit()
 
 
 def _finish_advisory(claim: _Claim, response: str) -> bool:

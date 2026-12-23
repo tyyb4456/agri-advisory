@@ -63,7 +63,7 @@ def add_user(engine):
             user = User(email=email, hashed_password="unused", role=role)
             db.add(user)
             db.commit()
-            token = create_access_token({"sub": str(user.id), "role": role})
+            token = create_access_token(user)
         return {"Authorization": f"Bearer {token}"}
 
     return _add

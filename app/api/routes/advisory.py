@@ -18,13 +18,19 @@ import logging
 from datetime import timedelta
 from typing import Literal, Optional
 
+import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc, func
 
-from app.core.dependencies import get_db, require_extension_worker, require_farmer_portal
-from app.core.rate_limit import RateLimit
-from app.api.queueing import queue_web_advisory
+from app.core.dependencies import (
+    get_db,
+    get_redis,
+    require_extension_worker,
+    require_farmer_portal,
+)
+from app.core.rate_limit import farmer_read_limit, poll_limit, web_question_limit
+from app.api.queueing import check_web_usage, queue_web_advisory
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.core.time import utcnow
@@ -33,10 +39,6 @@ from app.schemas.types import MAX_PAGE, Phone
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-
-# Farmer-facing endpoints have no login but are rate-limited
-_farmer_read_limit  = RateLimit(times=30, seconds=60)   # 30 reads/min per IP
-_farmer_write_limit = RateLimit(times=5,  seconds=60)   # 5 submissions/min per IP
 
 
 # ── 1. Farmer's advisory history ─────────────────────────────
@@ -49,7 +51,7 @@ async def get_farmer_advisory_history(
     farmer_phone: Phone,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    _=Depends(_farmer_read_limit),
+    _=Depends(farmer_read_limit),
     limit: int = Query(default=20, ge=1, le=50),
     offset: int = Query(default=0, ge=0),
 ):
@@ -111,7 +113,7 @@ async def get_advisory_detail(
     advisory_id: uuid.UUID,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    _=Depends(_farmer_read_limit),
+    _=Depends(farmer_read_limit),
 ):
     """
     Full advisory detail including the AI response text.
@@ -157,7 +159,8 @@ async def submit_advisory(
     payload: AdvisoryCreate,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    _=Depends(_farmer_write_limit),
+    redis: aioredis.Redis = Depends(get_redis),
+    _=Depends(web_question_limit),
 ):
     """
     Farmer submits a text question from the portal (no photo).
@@ -174,6 +177,8 @@ async def submit_advisory(
     )
     if not farmer:
         raise HTTPException(status_code=404, detail="Farmer not found")
+
+    await check_web_usage(payload.farmer_phone, redis)
 
     advisory = AdvisoryRequest(
         farmer_phone=payload.farmer_phone,
@@ -202,7 +207,7 @@ async def get_advisory_status(
     advisory_id: uuid.UUID,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    _=Depends(_farmer_read_limit),
+    _=Depends(poll_limit),
 ):
     """
     Lightweight status poll — used by the portal while waiting for results.

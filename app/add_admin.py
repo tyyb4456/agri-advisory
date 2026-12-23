@@ -43,6 +43,8 @@ def main() -> int:
             if answer.strip().lower() != "y":
                 print("Nothing was changed.")
                 return 1
+            # Whoever knew the old password is logged out.
+            user.token_version = User.token_version + 1
         else:
             user = User(email=data.email)
             db.add(user)

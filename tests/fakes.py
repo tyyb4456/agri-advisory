@@ -36,13 +36,12 @@ class FakeAsyncRedis:
     def __init__(self):
         self.values = {}
         self.ttls = {}
-        self.counts = {}
 
     async def get(self, key):
         return self.values.get(key)
 
     async def set(self, key, value, nx=False, ex=None):
-        if nx and key in self.ttls:
+        if nx and key in self.values:
             return None
         self.values[key] = value
         self.ttls[key] = ex
@@ -62,12 +61,22 @@ class FakeAsyncRedis:
         self.ttls.pop(key, None)
 
     async def incr(self, key):
-        self.counts[key] = self.counts.get(key, 0) + 1
-        return self.counts[key]
+        self.values[key] = str(int(self.values.get(key, 0)) + 1)
+        return int(self.values[key])
+
+    async def eval(self, script, numkeys, key, seconds):
+        """Only the counter script is supported."""
+        from app.core import counters
+
+        assert script == counters.COUNT_SCRIPT and numkeys == 1
+        count = await self.incr(key)
+        if self.ttls.get(key) is None:
+            self.ttls[key] = int(seconds)
+        return [count, self.ttls[key]]
 
 
 class FakeRedis:
-    """Stands in for the workers' Redis connection, including the farmer lock."""
+    """Stands in for the workers' Redis connection: the farmer lock and the counters."""
 
     def __init__(self):
         self.values = {}
@@ -83,17 +92,31 @@ class FakeRedis:
     def get(self, key):
         return self.values.get(key)
 
+    def ttl(self, key):
+        if key not in self.values:
+            return -2
+        expiry = self.expiry_ms.get(key)
+        return -1 if expiry is None else expiry // 1000
+
     def delete(self, *keys):
         for key in keys:
             self.values.pop(key, None)
             self.expiry_ms.pop(key, None)
 
-    def eval(self, script, numkeys, key, token):
-        """Only the lock release script is supported: delete if the token matches."""
+    def eval(self, script, numkeys, key, argument):
+        """The lock release script and the counter script."""
+        from app.core import counters
         from app.services import locks
 
-        assert script == locks.RELEASE_SCRIPT and numkeys == 1
-        if self.values.get(key) == token:
+        assert numkeys == 1
+        if script == counters.COUNT_SCRIPT:
+            self.values[key] = str(int(self.values.get(key, 0)) + 1)
+            if self.expiry_ms.get(key) is None:
+                self.expiry_ms[key] = int(argument) * 1000
+            return [int(self.values[key]), self.expiry_ms[key] // 1000]
+
+        assert script == locks.RELEASE_SCRIPT
+        if self.values.get(key) == argument:
             self.delete(key)
             return 1
         return 0
@@ -160,6 +183,13 @@ def image_bytes(fmt="JPEG", size=(200, 200)) -> bytes:
     return buffer.getvalue()
 
 
+def cheap_hash(password) -> str:
+    """A real bcrypt hash with the lowest cost, for tests that log in many times."""
+    from app.core.security import pwd_context
+
+    return pwd_context.using(bcrypt__rounds=4).hash(password)
+
+
 def login_headers(engine, role, email=None) -> dict:
     """Add a user with this role and return the headers of a logged-in request."""
     from sqlalchemy.orm import Session
@@ -175,7 +205,7 @@ def login_headers(engine, role, email=None) -> dict:
         )
         db.add(user)
         db.commit()
-        token = create_access_token({"sub": str(user.id), "role": role})
+        token = create_access_token(user)
     return {"Authorization": f"Bearer {token}"}
 
 

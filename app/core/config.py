@@ -1,10 +1,61 @@
 # app/core/config.py
-from pydantic_settings import BaseSettings
+"""
+Settings, from environment variables and the .env file.
+
+The defaults are the safe production values. A wrong value stops the app at
+start; the error never shows the value, because it may be a secret.
+"""
+
+import ipaddress
+from typing import Annotated, Literal
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+MIN_SECRET_KEY_LENGTH = 32
+
+Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _split(value):
+    """A comma-separated setting as a list."""
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return value
+
+
+def _redis_database(url: str, number: int) -> str:
+    """The same Redis server with another database number."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("redis", "rediss"):
+        raise ValueError(
+            "set CELERY_BROKER_URL and CELERY_RESULT_BACKEND, "
+            "because they cannot be worked out from this kind of REDIS_URL"
+        )
+    # ?db= would win over the number in the path.
+    query = urlencode([(k, v) for k, v in parse_qsl(parts.query) if k != "db"])
+    return urlunsplit(parts._replace(path=f"/{number}", query=query))
+
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore",
+        hide_input_in_errors=True,   # the input may be SECRET_KEY
+    )
+
+    # "development" turns on the API docs and allows SQL logging.
+    ENVIRONMENT: Literal["production", "development"] = "production"
+    # Logs every SQL statement with its values. Only works in development.
+    DEBUG: bool = False
+
     DATABASE_URL: str
     SECRET_KEY: str
-    DEBUG: bool = False
+    # How long a login lasts. Logout, disabling a user and role changes do not
+    # wait for this: every request checks the user.
+    ACCESS_TOKEN_MINUTES: int = Field(default=480, ge=1)
+
     GOOGLE_API_KEY: str
     WHATSAPP_TOKEN: str = ""
     WHATSAPP_PHONE_NUMBER_ID: str = ""
@@ -14,12 +65,90 @@ class Settings(BaseSettings):
     # The farmer portal endpoints have no login: anyone who knows a phone number
     # can use them. Keep this off wherever the API can be reached by others.
     FARMER_PORTAL_ENABLED: bool = False
-    # Redis — used for Celery broker AND agent conversation history
+
+    # Conversation history, counters and locks.
     # Default matches docker-compose; override in .env for production
     REDIS_URL: str = "redis://localhost:6379/0"
+    # Blank means databases 1 and 2 of REDIS_URL.
+    CELERY_BROKER_URL: str = ""
+    CELERY_RESULT_BACKEND: str = ""
 
-    class Config:
-        env_file = ".env"
-        extra = "ignore"  # optional safety
+    # Websites that may call the API from a browser, separated by commas.
+    CORS_ORIGINS: Annotated[list[str], NoDecode] = []
+    # Proxies in front of the API (addresses or networks, separated by commas).
+    # X-Forwarded-For is believed only when the connection comes from one.
+    TRUSTED_PROXIES: Annotated[list[Network], NoDecode] = []
+
+    # ── Limits ────────────────────────────────────────────────
+    PHONE_MESSAGES_PER_HOUR: int = Field(default=20, ge=0)
+    # Days are calendar days in Pakistan. 0 stops Gemini completely.
+    GEMINI_DAILY_CALLS_PER_FARMER: int = Field(default=100, ge=0)
+    GEMINI_DAILY_CALLS_TOTAL: int = Field(default=1000, ge=0)
+
+    @field_validator("SECRET_KEY")
+    @classmethod
+    def _long_secret_key(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < MIN_SECRET_KEY_LENGTH:
+            raise ValueError(
+                f"must have at least {MIN_SECRET_KEY_LENGTH} characters. Make one with: "
+                f'python -c "import secrets; print(secrets.token_urlsafe(48))"'
+            )
+        return value
+
+    @field_validator("CORS_ORIGINS", mode="before")
+    @classmethod
+    def _read_origins(cls, value):
+        return _split(value)
+
+    @field_validator("CORS_ORIGINS")
+    @classmethod
+    def _check_origins(cls, origins: list[str]) -> list[str]:
+        checked = []
+        for origin in origins:
+            origin = origin.rstrip("/")
+            parts = urlsplit(origin)
+            if (
+                parts.scheme not in ("http", "https")
+                or not parts.netloc
+                or "*" in origin
+                or origin != f"{parts.scheme}://{parts.netloc}"
+            ):
+                raise ValueError("each origin must look like https://dashboard.example.com")
+            checked.append(origin)
+        return checked
+
+    @field_validator("TRUSTED_PROXIES", mode="before")
+    @classmethod
+    def _read_proxies(cls, value):
+        return _split(value)
+
+    @field_validator("TRUSTED_PROXIES")
+    @classmethod
+    def _check_proxies(cls, networks: list[Network]) -> list[Network]:
+        if any(network.prefixlen == 0 for network in networks):
+            raise ValueError("a network that covers every address is not a proxy")
+        return networks
+
+    @model_validator(mode="after")
+    def _fill_celery_urls(self):
+        if not self.CELERY_BROKER_URL:
+            self.CELERY_BROKER_URL = _redis_database(self.REDIS_URL, 1)
+        if not self.CELERY_RESULT_BACKEND:
+            self.CELERY_RESULT_BACKEND = _redis_database(self.REDIS_URL, 2)
+        return self
+
+    @property
+    def is_development(self) -> bool:
+        return self.ENVIRONMENT == "development"
+
+    @property
+    def engine_options(self) -> dict:
+        """SQL logging, and whether database errors may show the values."""
+        return {
+            "echo": self.is_development and self.DEBUG,
+            "hide_parameters": not self.is_development,
+        }
+
 
 settings = Settings()

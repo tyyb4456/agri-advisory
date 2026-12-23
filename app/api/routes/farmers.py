@@ -25,7 +25,7 @@ from app.core.dependencies import (
     require_extension_worker,
     require_farmer_portal,
 )
-from app.core.rate_limit import farmer_registration_limit
+from app.core.rate_limit import farmer_check_limit, farmer_registration_limit
 from app.models.farmer import Farmer
 from app.models.field import Field
 from app.schemas.farmer import FarmerCreate, FarmerResponse
@@ -111,7 +111,7 @@ async def check_farmer_exists(
     phone: Phone,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    _=Depends(farmer_registration_limit),
+    _=Depends(farmer_check_limit),
 ):
     """
     Used by the farmer portal registration flow to validate phone before submitting.
@@ -119,7 +119,7 @@ async def check_farmer_exists(
     Returns {"exists": true} exactly when registering would be refused: only an
     active farmer counts. No farmer data is returned.
 
-    Rate-limited (shares the registration limit) so it can't be used to bulk-probe
+    Rate-limited so it can't be used to bulk-probe
     phone numbers.
     """
     result = await db.execute(

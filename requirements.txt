@@ -8,7 +8,7 @@ openmeteo-requests
 httpx
 pydantic-settings
 passlib[bcrypt]
-python-jose[cryptography]
+pyjwt
 alembic
 psycopg2-binary
 asyncpg

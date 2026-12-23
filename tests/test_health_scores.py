@@ -58,7 +58,7 @@ def get(client, engine, field_id):
         )
         db.add(user)
         db.commit()
-        token = create_access_token({"sub": str(user.id), "role": user.role})
+        token = create_access_token(user)
 
     def _get(path):
         response = client.get(
@@ -169,7 +169,7 @@ def tools(field_id, monkeypatch):
     monkeypatch.setattr(
         advisory_agent, "get_weather_for_field", lambda lat, lng: dict(WEATHER)
     )
-    built = advisory_agent._build_tools(PHONE, None, None, None, None, None)
+    built = advisory_agent._build_tools(PHONE, None, None, None, None, None, lambda: None)
     return {tool.name: tool for tool in built}
 
 

@@ -6,7 +6,18 @@ import os
 os.environ.update(
     DATABASE_URL="postgresql+asyncpg://test:test@127.0.0.1:1/test",
     REDIS_URL="redis://127.0.0.1:1/0",
-    SECRET_KEY="test-secret",
+    # Blank: taken from REDIS_URL, and never from the .env file.
+    CELERY_BROKER_URL="",
+    CELERY_RESULT_BACKEND="",
+    SECRET_KEY="test-secret-that-is-long-enough-to-use",
+    ENVIRONMENT="production",
+    DEBUG="false",
+    CORS_ORIGINS="",
+    TRUSTED_PROXIES="",
+    ACCESS_TOKEN_MINUTES="480",
+    PHONE_MESSAGES_PER_HOUR="20",
+    GEMINI_DAILY_CALLS_PER_FARMER="100",
+    GEMINI_DAILY_CALLS_TOTAL="1000",
     GOOGLE_API_KEY="test-key",
     WHATSAPP_TOKEN="",
     WHATSAPP_PHONE_NUMBER_ID="",
@@ -55,11 +66,13 @@ def redis():
 
 @pytest.fixture(autouse=True)
 def worker_redis(monkeypatch):
-    """The workers' Redis, used for the farmer lock. Never the real one."""
+    """The workers' Redis, for the farmer lock and the counters. Never the real one."""
+    from app.services import advisory_agent
     from app.tasks import advisory_tasks
 
     fake = FakeRedis()
     monkeypatch.setattr(advisory_tasks, "redis_client", fake)
+    monkeypatch.setattr(advisory_agent, "redis_client", fake)
     return fake
 
 

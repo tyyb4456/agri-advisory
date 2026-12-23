@@ -25,7 +25,7 @@ class MessageStatus(str, enum.Enum):
     queued     = "queued"       # waiting for a worker, or for its retry time
     processing = "processing"   # a worker is on it
     answered   = "answered"     # the answer or notice was accepted by WhatsApp
-    failed     = "failed"       # gave up; the apology was sent or the reason is in error
+    failed     = "failed"       # not answered; the reason is in error
     ignored    = "ignored"      # reactions and system messages: no reply on purpose
 
 

@@ -128,7 +128,9 @@ def diagnosed(monkeypatch, engine):
 
 def photo_tool(content):
     b64 = base64.b64encode(content).decode()
-    tools = advisory_agent._build_tools(PHONE, None, b64, "image/jpeg", None, None)
+    tools = advisory_agent._build_tools(
+        PHONE, None, b64, "image/jpeg", None, None, lambda: None
+    )
     return {tool.name: tool for tool in tools}["analyze_crop_photo"]
 
 

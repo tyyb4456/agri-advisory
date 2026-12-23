@@ -40,7 +40,9 @@ def registered(engine):
 
 
 def tools(phone=PHONE, latitude=None, longitude=None):
-    built = advisory_agent._build_tools(phone, None, None, None, latitude, longitude)
+    built = advisory_agent._build_tools(
+        phone, None, None, None, latitude, longitude, lambda: None
+    )
     return {tool.name: tool for tool in built}
 
 

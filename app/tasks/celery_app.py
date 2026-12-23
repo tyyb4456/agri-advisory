@@ -6,8 +6,8 @@ from app.core.config import settings
 
 celery_app = Celery(
     "agri_advisory",
-    broker=settings.REDIS_URL.replace("/0", "/1"),
-    backend=settings.REDIS_URL.replace("/0", "/2"),
+    broker=settings.CELERY_BROKER_URL,
+    backend=settings.CELERY_RESULT_BACKEND,
     include=[
         "app.tasks.advisory_tasks",
         "app.tasks.report_tasks",

@@ -5,13 +5,14 @@ import logging
 import uuid
 from typing import Annotated
 
+import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.queueing import queue_web_advisory
-from app.core.dependencies import get_db, require_farmer_portal
-from app.core.rate_limit import disease_scan_limit
+from app.api.queueing import check_web_usage, queue_web_advisory
+from app.core.dependencies import get_db, get_redis, require_farmer_portal
+from app.core.rate_limit import disease_scan_limit, poll_limit
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.schemas.types import MAX_QUERY_LENGTH, Phone
@@ -48,6 +49,7 @@ async def scan_crop_image(
     image: Annotated[UploadFile, File()],
     query_text: Annotated[str, Form(max_length=MAX_QUERY_LENGTH)] = "",
     db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
 ):
     """
     Accepts a crop photo and a farmer phone number for AI disease analysis.
@@ -70,6 +72,8 @@ async def scan_crop_image(
     )
     if not farmer:
         raise HTTPException(status_code=404, detail="Farmer not found.")
+
+    await check_web_usage(farmer_phone, redis)
 
     advisory = AdvisoryRequest(
         farmer_phone=farmer_phone,
@@ -96,7 +100,10 @@ async def scan_crop_image(
     }
 
 
-@router.get("/scan/{advisory_id}", dependencies=[Depends(require_farmer_portal)])
+@router.get(
+    "/scan/{advisory_id}",
+    dependencies=[Depends(require_farmer_portal), Depends(poll_limit)],
+)
 async def get_scan_result(
     advisory_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),

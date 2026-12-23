@@ -22,6 +22,7 @@ import httpx
 import redis as redis_lib
 from dotenv import load_dotenv
 from langchain.agents import create_agent
+from langchain.agents.middleware import AgentMiddleware
 from langchain.chat_models import init_chat_model
 from langchain_core.exceptions import ModelError, ModelInvalidRequestError
 from langchain_core.messages import AIMessage, HumanMessage
@@ -32,6 +33,7 @@ from sqlalchemy.orm import Session
 
 from app.core import sync_db
 from app.core.config import settings
+from app.core.time import utcnow
 from app.models.farmer import Farmer
 from app.models.field import Field
 from app.schemas.types import (
@@ -44,6 +46,7 @@ from app.schemas.types import (
     Name,
     ShortText,
 )
+from app.services import usage
 from app.services.images import NotAPhoto, check_photo
 from app.services.satellite import get_weather_for_field
 
@@ -90,6 +93,20 @@ def _is_dead_link(exc: Exception) -> bool:
         status = exc.response.status_code
         return 400 <= status < 500 and status not in (408, 429)
     return isinstance(exc, ImageRefused)
+
+
+# ── Counting Gemini calls ─────────────────────────────────────
+
+class _CountCalls(AgentMiddleware):
+    """Counts each call the agent loop makes, before it is made."""
+
+    def __init__(self, count):
+        super().__init__()
+        self._count = count
+
+    def wrap_model_call(self, request, handler):
+        self._count()
+        return handler(request)
 
 
 # ── Conversation memory ───────────────────────────────────────
@@ -377,6 +394,7 @@ def _build_tools(
     image_media_type: Optional[str],
     ctx_latitude: Optional[float],
     ctx_longitude: Optional[float],
+    count_call,
 ):
     @tool
     def get_farmer_profile() -> str:
@@ -414,6 +432,7 @@ def _build_tools(
 
         profile = _load_profile(phone)
         crop_type = profile.get("crop_type") if profile else None
+        count_call()
         try:
             return _diagnose_image(b64, media_type or "image/jpeg", crop_type)
         except ModelInvalidRequestError as exc:
@@ -707,12 +726,19 @@ def run_agent_turn(
     image_media_type: str | None = None,
     latitude: float | None = None,
     longitude: float | None = None,
+    channel: str = "whatsapp",
 ) -> str:
     """Run one conversational turn for a farmer and return the reply text.
 
     Raises if the model fails or returns nothing. The calling task decides
     whether to retry, and failed turns are never written to chat history.
+
+    Every Gemini call is counted for this phone and channel. The caller checks
+    the daily caps before starting a turn.
     """
+    def count_call():
+        usage.record_call(redis_client, phone, channel, utcnow())
+
     profile = _load_profile(phone)
 
     if latitude is not None and longitude is not None:
@@ -729,12 +755,14 @@ def run_agent_turn(
         image_media_type=image_media_type,
         ctx_latitude=ctx_latitude,
         ctx_longitude=ctx_longitude,
+        count_call=count_call,
     )
 
     agent = create_agent(
         model=llm,
         tools=tools,
         system_prompt=_build_system_prompt(phone, profile),
+        middleware=[_CountCalls(count_call)],
     )
 
     user_text = (text or "").strip()

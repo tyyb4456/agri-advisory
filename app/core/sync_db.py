@@ -13,4 +13,5 @@ from app.core.config import settings
 engine = create_engine(
     settings.DATABASE_URL.replace("postgresql+asyncpg", "postgresql+psycopg2"),
     pool_pre_ping=True,
+    **settings.engine_options,
 )

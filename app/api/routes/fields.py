@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from app.core.dependencies import get_db, require_extension_worker, require_farmer_portal
-from app.core.rate_limit import farmer_registration_limit
+from app.core.rate_limit import add_field_limit
 from app.models.field import Field
 from app.models.farmer import Farmer
 from app.schemas.field import FieldCreate, FieldResponse
@@ -20,7 +20,7 @@ router = APIRouter()
     "/",
     response_model=FieldResponse,
     status_code=201,
-    dependencies=[Depends(require_farmer_portal), Depends(farmer_registration_limit)],
+    dependencies=[Depends(require_farmer_portal), Depends(add_field_limit)],
 )
 async def create_field(
     payload: FieldCreate,
@@ -29,8 +29,7 @@ async def create_field(
 ):
     """
     Farmer portal only (off unless FARMER_PORTAL_ENABLED is set), called right
-    after farmer registration. No JWT required, but rate-limited (shares the registration
-    limit so the portal's 2-step register flow counts as one combined action).
+    after farmer registration. No JWT required, but rate-limited.
 
     Validates that the farmer_phone actually exists before creating the field,
     so random phone numbers can't be used to create orphaned field records.

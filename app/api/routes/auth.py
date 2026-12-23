@@ -3,17 +3,16 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
 import redis.asyncio as aioredis
 
 from app.core.dependencies import (
     get_current_user,
     get_db,
     get_redis,
-    invalidate_user_cache,
     require_admin,
 )
-from app.core.rate_limit import login_limit
+from app.core.rate_limit import clear_account_login, count_account_login, login_limit
 from app.core.security import hash_password, verify_password, create_access_token
 from app.models.user import User
 from app.schemas.user import UserCreate, UserResponse, TokenResponse
@@ -57,11 +56,14 @@ async def login(
     request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: AsyncSession = Depends(get_db),
+    redis: aioredis.Redis = Depends(get_redis),
 ):
     """
-    Rate-limited to 10 attempts per IP per 15 minutes.
-    Prevents credential stuffing against extension worker accounts.
+    Limited per address (10 attempts per 15 minutes) and per account (20 failed
+    attempts per 15 minutes, from any address).
     """
+    await count_account_login(redis, form_data.username)
+
     result = await db.execute(select(User).where(User.email == form_data.username))
     user = result.scalar_one_or_none()
 
@@ -75,7 +77,8 @@ async def login(
     if not user.is_active:
         raise HTTPException(status_code=403, detail="Account disabled")
 
-    token = create_access_token({"sub": str(user.id), "role": user.role})
+    token = create_access_token(user)
+    await clear_account_login(redis, form_data.username)
     return TokenResponse(access_token=token, user=UserResponse.model_validate(user))
 
 
@@ -87,8 +90,14 @@ async def get_me(current_user=Depends(get_current_user)):
 @router.post("/logout")
 async def logout(
     current_user=Depends(get_current_user),
-    redis: aioredis.Redis = Depends(get_redis),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Invalidates the Redis auth cache so role changes take effect immediately."""
-    await invalidate_user_cache(str(current_user.id), redis)
+    """Ends every session of this user, on all devices, at once."""
+    await db.execute(
+        update(User)
+        .where(User.id == current_user.id)
+        .values(token_version=User.token_version + 1)
+        .execution_options(synchronize_session=False)
+    )
+    await db.commit()
     return {"status": "logged out"}

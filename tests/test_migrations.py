@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parent.parent
 PHASE3 = ROOT / "alembic/versions/7c4e2a9b1f30_phase3_whatsapp_messages.py"
 PHASE4_REVISION = "3b8f6d2a9c41"
 PHASE4 = ROOT / f"alembic/versions/{PHASE4_REVISION}_phase4_clean_data.py"
+PHASE5_REVISION = "9d2e7c4b1a60"
+PHASE5 = ROOT / f"alembic/versions/{PHASE5_REVISION}_phase5_token_version.py"
 PHASE3_SCHEMA = ROOT / "tests/data/schema_7c4e2a9b1f30.sqlite.sql"
 
 
@@ -42,9 +44,9 @@ def columns(conn, table):
     return {column["name"] for column in sa.inspect(conn).get_columns(table)}
 
 
-def test_phase4_is_the_only_head():
+def test_phase5_is_the_only_head():
     scripts = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert scripts.get_heads() == [PHASE4_REVISION]
+    assert scripts.get_heads() == [PHASE5_REVISION]
 
 
 def test_phase3_matches_the_models_and_can_be_undone(tmp_path):
@@ -144,7 +146,9 @@ def test_phase4_matches_the_models_and_can_be_undone(tmp_path):
         step(migration.upgrade)
         for table in PHASE4_TABLES:
             model = Base.metadata.tables[table]
-            assert columns(conn, table) == {c.name for c in model.columns}, table
+            # users.token_version came later, in phase 5.
+            expected = {c.name for c in model.columns} - {"token_version"}
+            assert columns(conn, table) == expected, table
             assert indexes(conn, table) == {i.name for i in model.indexes}, table
             assert checks(conn, table) == model_checks(table), table
         # has_image is filled in from the photo columns.
@@ -168,6 +172,40 @@ def test_phase4_matches_the_models_and_can_be_undone(tmp_path):
 
         step(migration.upgrade)  # and it can run again
         assert "has_image" in columns(conn, "advisory_requests")
+
+
+def test_phase5_adds_token_version_and_can_be_undone(tmp_path):
+    migration = load(PHASE5)
+    engine = sa.create_engine(f"sqlite:///{(tmp_path / 'm.db').as_posix()}")
+
+    with engine.begin() as conn:
+        for statement in PHASE3_SCHEMA.read_text(encoding="utf-8").split(";"):
+            if "CREATE TABLE users" in statement:
+                conn.exec_driver_sql(statement)
+        conn.exec_driver_sql(
+            "INSERT INTO users (id, email, hashed_password, role, is_active, created_at) "
+            "VALUES ('u1', 'a@example.com', 'x', 'admin', 1, '2026-12-01 10:00:00.000000')"
+        )
+        before = columns(conn, "users")
+
+        def step(function):
+            with Operations.context(MigrationContext.configure(conn)):
+                function()
+
+        for _ in range(2):   # up, down, and up again
+            step(migration.upgrade)
+            assert columns(conn, "users") == {
+                c.name for c in Base.metadata.tables["users"].columns
+            }
+            assert conn.exec_driver_sql(
+                "SELECT email, token_version FROM users"
+            ).all() == [("a@example.com", 0)]
+            with pytest.raises(sa.exc.IntegrityError):
+                with conn.begin_nested():
+                    conn.exec_driver_sql("UPDATE users SET token_version = NULL")
+            step(migration.downgrade)
+            assert columns(conn, "users") == before
+            assert conn.exec_driver_sql("SELECT count(*) FROM users").scalar() == 1
 
 
 def test_old_downgrades_name_what_they_drop():
@@ -197,6 +235,8 @@ def test_every_migration_runs_both_ways_on_an_empty_postgres_database():
     alembic("downgrade", "base")
     alembic("upgrade", "head")
     alembic("downgrade", "base")
+    alembic("upgrade", "head")
+    alembic("downgrade", "3b8f6d2a9c41")
     alembic("upgrade", "head")
     alembic("downgrade", "7c4e2a9b1f30")
     alembic("upgrade", "head")

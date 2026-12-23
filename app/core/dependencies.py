@@ -1,6 +1,5 @@
 # app/core/dependencies.py
 
-import json
 import uuid
 import redis.asyncio as aioredis
 
@@ -15,7 +14,7 @@ from app.core.security import decode_access_token
 # ── PostgreSQL ────────────────────────────────────────────────
 engine = create_async_engine(
     settings.DATABASE_URL,
-    echo=settings.DEBUG,
+    **settings.engine_options,
     # Pool tuning — defaults are too conservative for production
     pool_size=10,
     max_overflow=20,
@@ -55,24 +54,10 @@ async def require_farmer_portal():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
 
-# ── Auth with Redis caching ───────────────────────────────────
+# ── Logged-in user ────────────────────────────────────────────
 #
-# Problem visible in logs:
-#   Every request fired "SELECT users ... WHERE users.id = $1::UUID"
-#   Even back-to-back requests from the same user within seconds.
-#   That's a DB round trip that adds ~10-50ms to every API call.
-#
-# Fix:
-#   Cache the user record in Redis for 5 minutes keyed by user_id.
-#   First request hits DB and warms the cache.
-#   All subsequent requests within 5 min read from Redis (~0.3ms).
-#   Cache is invalidated on logout or if user is deactivated.
-#
-# TTL is 5 minutes — short enough that role changes propagate quickly,
-# long enough to eliminate the DB hit on dashboard polling.
-
-AUTH_CACHE_TTL = 300  # 5 minutes
-AUTH_CACHE_KEY = "auth:user:{user_id}"
+# The user is read from the database on every request, by primary key. Do not
+# cache it: logout, disabling a user and role changes must count at once (M17).
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 
@@ -80,8 +65,9 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 async def get_current_user(
     token: str = Depends(oauth2_scheme),
     db: AsyncSession = Depends(get_db),
-    redis: aioredis.Redis = Depends(get_redis),
 ):
+    from app.models.user import User
+
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid or expired token",
@@ -91,65 +77,21 @@ async def get_current_user(
     payload = decode_access_token(token)
     if not payload:
         raise credentials_exception
+    try:
+        user_id = uuid.UUID(payload["sub"])
+    except ValueError:
+        raise credentials_exception from None
 
-    user_id: str = payload.get("sub")
-    if not user_id:
+    user = await db.scalar(select(User).where(User.id == user_id))
+    version = payload["ver"]
+    if (
+        user is None
+        or not user.is_active
+        or type(version) is not int      # False would equal 0
+        or version != user.token_version
+    ):
         raise credentials_exception
-
-    # 1. Try Redis cache first
-    cache_key = AUTH_CACHE_KEY.format(user_id=user_id)
-    cached = await redis.get(cache_key)
-    if cached:
-        user_data = json.loads(cached)
-        # Return a lightweight namespace object — avoids ORM overhead entirely
-        return _UserProxy(user_data)
-
-    # 2. Cache miss — hit DB
-    from app.models.user import User
-    result = await db.execute(
-        select(User).where(User.id == uuid.UUID(user_id))
-    )
-    user = result.scalar_one_or_none()
-
-    if not user or not user.is_active:
-        raise credentials_exception
-
-    # 3. Populate cache
-    user_data = {
-        "id":           str(user.id),
-        "email":        user.email,
-        "phone_number": user.phone_number,
-        "role":         user.role.value,
-        "is_active":    user.is_active,
-        "created_at":   user.created_at.isoformat(),
-    }
-    await redis.setex(cache_key, AUTH_CACHE_TTL, json.dumps(user_data))
-
-    return _UserProxy(user_data)
-
-
-async def invalidate_user_cache(user_id: str, redis: aioredis.Redis):
-    """Call this on logout or when a user's role/status changes."""
-    cache_key = AUTH_CACHE_KEY.format(user_id=user_id)
-    await redis.delete(cache_key)
-
-
-class _UserProxy:
-    """
-    Lightweight stand-in for the SQLAlchemy User ORM object.
-    Returned from cache — no DB session needed, no ORM overhead.
-    Matches the same attribute interface so all existing code works unchanged.
-    """
-    __slots__ = ("id", "email", "phone_number", "role", "is_active", "created_at")
-
-    def __init__(self, data: dict):
-        from app.models.user import UserRole
-        self.id           = uuid.UUID(data["id"])
-        self.email        = data["email"]
-        self.phone_number = data.get("phone_number")
-        self.role         = UserRole(data["role"])
-        self.is_active    = data["is_active"]
-        self.created_at   = data["created_at"]
+    return user
 
 
 async def require_extension_worker(current_user=Depends(get_current_user)):

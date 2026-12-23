@@ -170,7 +170,7 @@ source venv/bin/activate        # Linux/macOS
 
 ```bash
 pip install fastapi uvicorn[standard] sqlalchemy[asyncio] asyncpg psycopg2-binary \
-  alembic pydantic-settings passlib[bcrypt] python-jose[cryptography] \
+  alembic pydantic-settings passlib[bcrypt] pyjwt \
   celery redis langchain langgraph langchain-google-genai \
   openmeteo-requests requests-cache retry-requests httpx python-dotenv
 ```
@@ -182,10 +182,10 @@ pip install fastapi uvicorn[standard] sqlalchemy[asyncio] asyncpg psycopg2-binar
 **Start the FastAPI server:**
 
 ```bash
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --reload --port 8000 --no-proxy-headers
 ```
 
-The API will be available at `http://localhost:8000`. Interactive docs are at `http://localhost:8000/docs`.
+The API will be available at `http://localhost:8000`. With `ENVIRONMENT=development`, interactive docs are at `http://localhost:8000/docs`.
 
 ---
 
@@ -214,6 +214,15 @@ uv run python -m app.add_admin
 ```
 
 After that, an admin creates other accounts with `POST /auth/register`.
+
+**Manage a user.** Each command ends the user's sessions at once:
+
+```bash
+uv run python -m app.manage_user disable worker@example.com
+uv run python -m app.manage_user enable worker@example.com
+uv run python -m app.manage_user role worker@example.com extension_worker
+uv run python -m app.manage_user logout worker@example.com
+```
 
 ---
 
@@ -274,13 +283,19 @@ Create a `.env` file in the project root:
 DATABASE_URL=postgresql+asyncpg://postgres:yourpassword@localhost:5432/agri_advisory
 
 # ── Security ──────────────────────────────────────────────────
-SECRET_KEY=your-very-long-random-secret-key-here
+# At least 32 characters, or the app does not start. Make one with:
+#   python -c "import secrets; print(secrets.token_urlsafe(48))"
+SECRET_KEY=
+ACCESS_TOKEN_MINUTES=480          # how long a login lasts
 
 # ── Google Gemini (required for AI advisory) ──────────────────
 GOOGLE_API_KEY=your-google-ai-studio-api-key
 
 # ── Redis ─────────────────────────────────────────────────────
 REDIS_URL=redis://localhost:6379/0
+# Optional. Blank means databases 1 and 2 of REDIS_URL.
+CELERY_BROKER_URL=
+CELERY_RESULT_BACKEND=
 
 # ── WhatsApp Cloud API (optional — needed for live WhatsApp) ──
 WHATSAPP_TOKEN=your-whatsapp-access-token
@@ -298,7 +313,22 @@ REDIS_PASSWORD=
 # ── Farmer portal (no login: local use only) ──────────────────
 FARMER_PORTAL_ENABLED=false
 
-# ── Debug ─────────────────────────────────────────────────────
+# ── Limits ────────────────────────────────────────────────────
+PHONE_MESSAGES_PER_HOUR=20
+GEMINI_DAILY_CALLS_PER_FARMER=100
+GEMINI_DAILY_CALLS_TOTAL=1000     # for everybody together; 0 stops Gemini
+
+# ── Web access ────────────────────────────────────────────────
+# Websites that may call the API from a browser, separated by commas
+CORS_ORIGINS=http://localhost:3000,http://localhost:3001,http://localhost:5173
+# Addresses of the proxies in front of the API, for example 10.0.0.5 or 10.0.0.0/24.
+# Leave it blank without a proxy. Always start uvicorn with --no-proxy-headers.
+TRUSTED_PROXIES=
+
+# ── Environment ───────────────────────────────────────────────
+# "development" turns on /docs. The default is "production".
+ENVIRONMENT=development
+# Logs every SQL statement with its values. Only works in development.
 DEBUG=False
 ```
 
@@ -320,7 +350,7 @@ DEBUG=False
 
 ## API Reference
 
-All routes are prefixed with `/api/v1`. Interactive docs: `http://localhost:8000/docs`
+All routes are prefixed with `/api/v1`. Interactive docs (only with `ENVIRONMENT=development`): `http://localhost:8000/docs`
 
 **Portal** endpoints have no login and return 404 unless `FARMER_PORTAL_ENABLED=true`.
 
@@ -331,6 +361,7 @@ Phone numbers may be sent in any common form (`+92 300-123 4567`, `03001234567`)
 | `POST` | `/auth/register` | Admin | Register a new user |
 | `POST` | `/auth/login` | Public | Login, get JWT token |
 | `GET` | `/auth/me` | JWT | Get current user |
+| `POST` | `/auth/logout` | JWT | End every session of this user, on all devices |
 | `POST` | `/farmers/` | Portal | Register a farmer |
 | `GET` | `/farmers/check` | Portal | Check if a phone number is registered |
 | `GET` | `/farmers/{phone}` | Extension Worker | Get farmer by phone number |

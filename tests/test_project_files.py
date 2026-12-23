@@ -45,3 +45,21 @@ def test_ci_runs_the_suite_on_every_push():
     assert re.search(r"^on:\s*\n\s+push:\s*$", workflow, re.MULTILINE)
     assert "pytest" in workflow
     assert "secrets." not in workflow
+
+
+def test_uvicorn_never_reads_proxy_headers_itself():
+    """By default uvicorn believes X-Forwarded-For from 127.0.0.1 (M8)."""
+    for name in ("docker-compose.yml", "Dockerfile"):
+        [start] = [
+            line for line in read(name).splitlines()
+            if "uvicorn" in line and "app.main:app" in line
+        ]
+        assert "--no-proxy-headers" in start, name
+    starts = [line for line in read("README.md").splitlines() if line.startswith("uvicorn ")]
+    assert starts and all("--no-proxy-headers" in line for line in starts)
+
+
+def test_compose_gives_every_app_service_its_own_celery_urls():
+    compose = read("docker-compose.yml")
+    assert len(re.findall(r"CELERY_BROKER_URL: redis://.*@redis:6379/1$", compose, re.M)) == 3
+    assert len(re.findall(r"CELERY_RESULT_BACKEND: redis://.*@redis:6379/2$", compose, re.M)) == 3
