@@ -13,7 +13,7 @@ project=agri-stack-check
 url=http://127.0.0.1:18000
 folder=$(mktemp -d)
 cd "$(dirname "$0")/.."
-cp -r Dockerfile .dockerignore docker-compose.yml pyproject.toml uv.lock alembic.ini alembic app "$folder"
+cp -r Dockerfile .dockerignore docker-compose.yml pyproject.toml uv.lock alembic.ini alembic app scripts "$folder"
 cd "$folder"
 
 password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
@@ -109,6 +109,65 @@ async def check():
 asyncio.run(check())
 PY
 ok "a login code works once and ends after too many tries"
+
+# Fake people, only in the database of this check.
+dc exec -T api python - <<'PY'
+from datetime import timedelta
+
+from sqlalchemy.orm import Session
+
+from app.core import sync_db
+from app.core.time import utcnow
+from app.models import (
+    AdvisoryRequest, Contact, Detection, Escalation, Farmer, Field, WhatsAppMessage,
+)
+
+old = utcnow() - timedelta(days=100)
+with Session(sync_db.engine) as db:
+    for phone, active in (("+923001234567", True), ("+923331112222", False)):
+        db.add(Farmer(phone_number=phone, name="Test", is_active=active, updated_at=old))
+        db.flush()
+        question = AdvisoryRequest(farmer_phone=phone, status="completed", created_at=old)
+        db.add_all([question, Field(farmer_phone=phone, name="N", crop_type="rice")])
+        db.flush()
+        db.add_all([
+            Detection(request_key=phone, farmer_phone=phone, created_at=old,
+                      advisory_request_id=question.id),
+            Escalation(request_key=phone, farmer_phone=phone, reason="severe"),
+            WhatsAppMessage(message_id=phone, phone=phone, kind="text", sent_at=old,
+                            status="answered", created_at=old),
+            Contact(phone=phone, created_at=old),
+        ])
+    db.commit()
+PY
+(cd "$folder" && env -u POSTGRES_PASSWORD -u REDIS_PASSWORD COMPOSE_PROJECT_NAME=$project \
+  bash scripts/backup.sh "$folder-backup") > "$folder/backup.txt"
+grep -q "  farmers 2" "$folder/backup.txt" && ls "$folder-backup"/agri-*.dump >/dev/null
+rm -rf "$folder-backup"
+ok "a backup can be restored, with its rows"
+
+dc exec -T api python - <<'PY'
+from datetime import timedelta
+
+from app.core.time import utcnow
+from app.services import erasure
+from app.services.agent import memory
+from app.tasks import advisory_tasks
+
+phone, client = "+923001234567", advisory_tasks.redis_client
+memory.save_history(phone, "question", "answer")
+deleted = erasure.erase_person(client, advisory_tasks.lock_key(phone), phone)
+assert all(count == 1 for count in deleted.values()) and len(deleted) == 7, deleted
+assert not list(client.scan_iter(match=f"*{phone}*"))
+
+# The other person is only old. Their case is open, so it stays.
+deleted, finished = erasure.erase_old(utcnow() - timedelta(days=90), 30)
+assert finished and deleted == {
+    "whatsapp_messages": 1, "detections": 1, "escalations": 0,
+    "advisory_requests": 1, "farmers": 1, "contacts": 1,
+}, deleted
+PY
+ok "one person's data and old data are erased"
 
 curl -s "$url/api/v1/farmers/+923001234567" >/dev/null
 curl -s "$url/api/v1/webhooks/webhook?hub.verify_token=verify-$password" >/dev/null

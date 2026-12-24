@@ -117,6 +117,11 @@ class FakeRedis:
             self.values.pop(key, None)
             self.expiry_ms.pop(key, None)
 
+    def scan_iter(self, match):
+        from fnmatch import fnmatchcase
+
+        return iter([key for key in self.values if fnmatchcase(key, match)])
+
     def eval(self, script, numkeys, key, argument):
         """The lock release script and the counter script."""
         from app.core import counters

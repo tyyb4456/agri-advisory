@@ -96,6 +96,9 @@ class Settings(BaseSettings):
     # X-Forwarded-For is believed only when the connection comes from one.
     TRUSTED_PROXIES: Annotated[list[Network], NoDecode] = []
 
+    # Delete messages, answers and diagnoses after this many days. 0 is off.
+    RETENTION_DAYS: int = 0
+
     # Error tracking. Blank turns it off. Phones, messages and error texts are
     # never sent, see app/core/errors.py.
     SENTRY_DSN: str = ""
@@ -141,6 +144,14 @@ class Settings(BaseSettings):
         value = value.strip()
         if not re.fullmatch(r"[a-z]{2,3}(_[A-Z]{2})?", value):
             raise ValueError("must be a Meta language code, for example ur or en_US")
+        return value
+
+    @field_validator("RETENTION_DAYS")
+    @classmethod
+    def _not_too_short(cls, value: int) -> int:
+        # WhatsApp may deliver a message again for days; we must still know it.
+        if value != 0 and value < 30:
+            raise ValueError("must be 0 (off) or at least 30")
         return value
 
     @field_validator("SENTRY_DSN")

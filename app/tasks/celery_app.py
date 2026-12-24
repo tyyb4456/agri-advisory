@@ -14,6 +14,7 @@ celery_app = Celery(
         "app.tasks.advisory_tasks",
         "app.tasks.report_tasks",
         "app.tasks.login_tasks",
+        "app.tasks.retention_tasks",
     ]
 )
 
@@ -32,6 +33,7 @@ celery_app.conf.update(
         "app.tasks.login_tasks.send_login_code":               {"queue": "advisory"},
         "app.tasks.advisory_tasks.cleanup_stuck_advisories":    {"queue": "default"},
         "app.tasks.advisory_tasks.purge_stale_image_blobs":     {"queue": "default"},
+        "app.tasks.retention_tasks.delete_old_data":           {"queue": "default"},
         "app.tasks.report_tasks.generate_weekly_farmer_reports":   {"queue": "default"},
         "app.tasks.report_tasks.send_farmer_report":               {"queue": "default"},
     },
@@ -49,6 +51,11 @@ celery_app.conf.update(
         "purge-stale-image-blobs": {
             "task": "app.tasks.advisory_tasks.purge_stale_image_blobs",
             "schedule": crontab(hour=3, minute=0),  # 3:00 AM Karachi, low traffic
+        },
+        # Does nothing unless RETENTION_DAYS is set.
+        "delete-old-data": {
+            "task": "app.tasks.retention_tasks.delete_old_data",
+            "schedule": crontab(hour=3, minute=30),
         },
     },
 

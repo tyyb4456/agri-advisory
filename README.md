@@ -26,6 +26,7 @@ What it does **not** do:
 - [Weekly Reports](#weekly-reports)
 - [Portal for Farmers](#portal-for-farmers)
 - [Approved Doses](#approved-doses)
+- [Backups and Deleting Data](#backups-and-deleting-data)
 - [Cost and Speed](#cost-and-speed)
 - [Tests](#tests)
 
@@ -53,6 +54,7 @@ WhatsApp Cloud API ──► FastAPI webhook ──► PostgreSQL (whatsapp_mess
 Celery Beat
   ├── every 10 minutes: cleanup_stuck_advisories
   ├── every night:      purge_stale_image_blobs (3:00 in Pakistan)
+  ├── every night:      delete_old_data (3:30, off by default)
   └── every Sunday:     generate_weekly_farmer_reports (8:00 in Pakistan)
 ```
 
@@ -144,6 +146,7 @@ agri-advisory/
 │   │   │   └── metrics.py         # Calls, tokens and time
 │   │   ├── contacts.py            # Privacy notice and commands
 │   │   ├── escalation.py          # Opens those cases
+│   │   ├── erasure.py             # Erases one person's data, and old data
 │   │   ├── login.py               # Login codes for farmers
 │   │   ├── media.py               # Safe download of WhatsApp photos
 │   │   ├── images.py              # Checks that a file is a photo
@@ -156,12 +159,16 @@ agri-advisory/
 │   │   ├── beat.py                # The scheduler and its sign of life
 │   │   ├── advisory_tasks.py      # Answers messages, cleans up
 │   │   ├── login_tasks.py         # Sends login codes
+│   │   ├── retention_tasks.py     # Deletes old data every night, if switched on
 │   │   └── report_tasks.py        # Weekly reports
 │   ├── models/                    # Database tables
 │   └── schemas/                   # Request and response formats
 ├── alembic/                       # Database migrations
 ├── tests/
-├── scripts/check_stack.sh         # Builds and runs the whole stack as a check
+├── scripts/
+│   ├── check_stack.sh             # Builds and runs the whole stack as a check
+│   ├── backup.sh                  # Backs up the database and checks the file
+│   └── check_backup.sh            # Restores a backup into a throwaway database
 ├── .github/workflows/tests.yml    # CI
 ├── Dockerfile
 ├── docker-compose.yml             # Production settings
@@ -199,13 +206,12 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 ```bash
 docker compose build
 docker compose stop api celery-worker celery-beat
-docker compose exec postgres pg_dump -U postgres -Fc -f /tmp/agri.dump agri_advisory
-docker compose cp postgres:/tmp/agri.dump ./agri.dump    # farmer data: move it to a safe place
+bash scripts/backup.sh /path/to/a/private/folder
 docker compose up -d --wait
 curl http://127.0.0.1:8000/ready
 ```
 
-On the first start, skip the `stop`, `pg_dump` and `cp` lines.
+On the first start, skip the `stop` and `backup.sh` lines.
 
 - `GET /health` says the process is up. `GET /ready` also checks Postgres and Redis and answers 200 or 503. Point your uptime monitor at `/ready`; the reason for a 503 is in the API's log.
 - **Behind a proxy**, set `TRUSTED_PROXIES`, or all callers share one rate limit. Requests from a proxy on the same machine reach the container from Docker's gateway address: `docker network inspect agri-advisor-ai_default --format '{{(index .IPAM.Config 0).Gateway}}'`. Check it again if the network is made again.
@@ -350,6 +356,10 @@ LOGIN_CODES_PER_DAY=200           # for everybody together; each code costs mone
 # Lets the agent show doses, but only approved rows of the treatments table.
 APPROVED_DOSES_ENABLED=false
 
+# ── Data retention ────────────────────────────────────────────
+# Delete old messages, answers and diagnoses after this many days. 0 is off, else 30 or more.
+RETENTION_DAYS=0
+
 # ── Limits ────────────────────────────────────────────────────
 PHONE_MESSAGES_PER_HOUR=20
 GEMINI_DAILY_CALLS_PER_FARMER=100
@@ -411,6 +421,7 @@ Phone numbers may be sent in any common form (`+92 300-123 4567`, `03001234567`)
 | `POST` | `/auth/users/{id}/enable` | Admin | Let a user log in again |
 | `GET` | `/farmers/{phone}` | Extension Worker | Get farmer by phone number |
 | `DELETE` | `/farmers/{phone}` | Admin | Deactivate a farmer and close their fields (history is kept; they may register again) |
+| `DELETE` | `/farmers/{phone}/data` | Admin | Erase everything about this phone number for good. Works for unregistered people too |
 | `GET` | `/farmers/` | Extension Worker | Active farmers, paginated |
 | `GET` | `/fields/{id}` | Extension Worker | One field |
 | `DELETE` | `/fields/{id}` | Extension Worker | Close a field |
@@ -522,6 +533,34 @@ The `treatments` table is empty. To give doses to farmers:
 4. Set `APPROVED_DOSES_ENABLED=true` and restart.
 
 Rows cannot be edited. To correct one, retire it and import the new version. The model never sees a product or a dose: it names a number, and code puts the approved text into the reply. After a photo, only a row for that diagnosis is used, and none if the confidence is low.
+
+---
+
+## Backups and Deleting Data
+
+**Backup.** This writes one file and restores it into a throwaway database, to prove that it can be read:
+
+```bash
+bash scripts/backup.sh /path/to/a/private/folder
+```
+
+Nothing runs it for you: do it every day, for example with cron or the Windows Task Scheduler, and copy the files to another machine. They hold farmers' data. `scripts/check_backup.sh <file>` checks an older file.
+
+**Restore.** The file goes into a new database, and the old one is kept until you delete it:
+
+```bash
+docker compose stop api celery-worker celery-beat
+docker compose exec -T postgres createdb -U postgres agri_restored
+docker compose exec -T postgres pg_restore -U postgres -d agri_restored --exit-on-error < file.dump
+docker compose exec -T postgres psql -U postgres -c 'ALTER DATABASE agri_advisory RENAME TO agri_old' -c 'ALTER DATABASE agri_restored RENAME TO agri_advisory'
+docker compose up -d --wait
+```
+
+**One person's data.** A farmer who sends `DELETE DATA` appears in `GET /escalations/?reason=delete_data`. An admin then calls `DELETE /farmers/{phone}/data`. That erases the farmer, fields, questions, messages, diagnoses, cases (this one too), the choice of reports and the chat history. It cannot be undone.
+
+**Old data.** With `RETENTION_DAYS=365`, a nightly job deletes messages, questions, diagnoses and closed cases older than a year, farmers deactivated for a year, and contacts who are not registered and have no messages left. Active farmers, their fields and open cases stay.
+
+**Backups keep what was erased.** Delete backup files after a fixed time, for example 90 days. After a restore, erase again whoever asked for it since that backup.
 
 ---
 
