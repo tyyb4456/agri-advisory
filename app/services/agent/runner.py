@@ -2,7 +2,8 @@
 One turn of the conversation, in a fixed order:
 
 1. a shared location is saved
-2. an attached photo is analysed, or its saved diagnosis is used again
+2. an attached photo is analysed, or its saved diagnosis is used again; a serious or
+   unclear one opens a case for an extension worker
 3. the agent answers, with two tools: get_weather and save_farmer_profile
 4. the reply is checked for doses and products; a bad one is written again or replaced
 5. an approved treatment is put in where the agent asked for it
@@ -20,6 +21,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
+from app.services import escalation
 from app.services.agent import llm, memory, treatments, vision
 from app.services.agent.metrics import Meter, MeterCalls
 from app.services.agent.profile import load_profile, save_location
@@ -98,6 +100,10 @@ def _run(
             meter=meter,
         )
         remembered.append("[photo attached]")
+        # Before the agent runs, so a serious case is not lost if it fails.
+        reason = escalation.reason_for(photo)
+        if reason:
+            escalation.open_case(phone, request_key, reason)
 
     rows = treatments.offered(profile, photo)
     agent = create_agent(
@@ -119,6 +125,8 @@ def _run(
         raise EmptyAgentReply("Agent returned no text")
     reply = _checked(reply, messages, meter)
 
+    if meter.outcome == "blocked":
+        escalation.open_case(phone, request_key, "blocked_reply")
     reply, history = treatments.fill_in(reply, rows)
     if not reply:
         raise EmptyAgentReply("The reply had only an unknown treatment")

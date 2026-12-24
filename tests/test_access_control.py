@@ -46,7 +46,7 @@ def all_routes():
 
 
 def call(client, method, path):
-    for name in ("advisory_id", "field_id", "user_id", "treatment_id"):
+    for name in ("advisory_id", "field_id", "user_id", "treatment_id", "case_id", "detection_id"):
         path = path.replace("{%s}" % name, UNKNOWN_ID)
     for name in ("farmer_phone", "phone_number", "farmer_id"):
         path = path.replace("{%s}" % name, PHONE)

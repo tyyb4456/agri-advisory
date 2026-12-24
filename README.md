@@ -65,6 +65,7 @@ One farmer's messages are answered one at a time, in the order they were written
 - **Photo:** always analysed before the agent runs. The result must have the right form and may not contain a dose, a percentage or a known product, or it is refused. It is saved in the `detections` table; the WhatsApp photo is never stored. A retry uses the saved result again.
 - **Unusable photo** (dead link, not a photo, no valid diagnosis): the farmer is asked for a new one.
 - **Reply check:** code looks for doses, products, spray intervals and invented percentages in the final reply. A bad reply is written again once, if there is time. If that fails too, the farmer gets a fixed safe reply.
+- **Serious or unclear cases:** a severe disease, an unidentified problem, a diagnosis with low confidence or a blocked reply opens a case for the extension workers (`GET /escalations/`). Nobody is notified, so somebody must read the list every day. The farmer is not promised a call.
 - **Location:** always saved on the farmer's field. If they are not registered yet, it is used when they register.
 - **New farmer:** the agent asks for name, district and crop in the chat and saves the profile.
 - **Farmer text is data:** names, villages and messages are sent to the model as JSON values, never as part of its instructions.
@@ -117,7 +118,8 @@ agri-advisory/
 │   │       ├── farmers.py         # Farmers
 │   │       ├── fields.py          # Fields
 │   │       ├── advisory.py        # Questions, history and answers
-│   │       ├── detections.py      # Photo upload
+│   │       ├── detections.py      # Photo upload, and the diagnoses for staff
+│   │       ├── escalations.py     # Cases for extension workers
 │   │       ├── treatments.py      # Approved doses: import, approve, retire
 │   │       ├── dashboard.py       # Lists and numbers for extension workers
 │   │       └── webhooks.py        # WhatsApp webhook
@@ -134,6 +136,7 @@ agri-advisory/
 │   │   │   ├── profile.py         # Profile and location in the database
 │   │   │   ├── memory.py          # Chat history in Redis
 │   │   │   └── metrics.py         # Calls, tokens and time
+│   │   ├── escalation.py          # Opens those cases
 │   │   ├── media.py               # Safe download of WhatsApp photos
 │   │   ├── images.py              # Checks that a file is a photo
 │   │   ├── locks.py               # One worker per farmer
@@ -409,6 +412,12 @@ Phone numbers may be sent in any common form (`+92 300-123 4567`, `03001234567`)
 | `GET` | `/advisory/farmer/{phone}` | Portal | A farmer's advisory history |
 | `GET` | `/advisory/farmer/{phone}/{id}` | Portal | One advisory in full. Also for polling: wait until `status` is `completed` or `failed` |
 | `POST` | `/detections/scan` | Portal | Upload a crop photo for analysis |
+| `GET` | `/detections/` | Extension Worker | Diagnoses of photos, by `phone`, `severity`, `confidence`, `has_disease` and `days` |
+| `GET` | `/detections/{id}` | Extension Worker | One diagnosis |
+| `GET` | `/escalations/` | Extension Worker | Open cases, oldest first. Also by `status`, `reason` and `phone` |
+| `GET` | `/escalations/{id}` | Extension Worker | One case with the question, the reply and the diagnosis |
+| `POST` | `/escalations/{id}/done` | Extension Worker | Close a case. Optional body: `{"note": "..."}` |
+| `POST` | `/escalations/{id}/reopen` | Extension Worker | Open it again |
 | `GET` | `/treatments/` | Extension Worker | Reviewed doses, by `status` and `crop` |
 | `POST` | `/treatments/import` | Admin | Import a CSV file. Every row becomes a draft |
 | `POST` | `/treatments/{id}/approve` | Admin | Approve a draft. Body: `{"reviewer": "name of the expert"}` |

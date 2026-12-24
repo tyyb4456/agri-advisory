@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from app.api.routes import farmers, webhooks, fields, auth, dashboard, detections, advisory, treatments
+from app.api.routes import farmers, webhooks, fields, auth, dashboard, detections, advisory, escalations, treatments
 from app.core import errors, health, logs
 from app.core.config import Settings, settings
 
@@ -55,6 +55,7 @@ def create_app(config: Settings = settings) -> FastAPI:
     app.include_router(fields.router,     prefix="/api/v1/fields",     tags=["Fields"])
     app.include_router(advisory.router,   prefix="/api/v1/advisory",   tags=["Advisory"])
     app.include_router(detections.router, prefix="/api/v1/detections", tags=["Detections"])
+    app.include_router(escalations.router, prefix="/api/v1/escalations", tags=["Escalations"])
     app.include_router(treatments.router, prefix="/api/v1/treatments", tags=["Treatments"])
     app.include_router(webhooks.router,   prefix="/api/v1/webhooks",   tags=["Webhooks"])
     app.include_router(dashboard.router,  prefix="/api/v1/dashboard",  tags=["Dashboard"])

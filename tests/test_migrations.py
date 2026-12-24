@@ -47,7 +47,7 @@ def columns(conn, table):
 
 
 # In order. Each is tested up, down and up again below.
-PHASE8 = ["5a1c7e3d9b20"]
+PHASE8 = ["5a1c7e3d9b20", "6b2d8f4e0c31"]
 
 
 def test_there_is_one_head():
