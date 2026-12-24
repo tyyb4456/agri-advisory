@@ -34,7 +34,7 @@ class AgentRun(Base):
     # Download and analysis together. Null without a photo.
     photo_ms: Mapped[int | None] = mapped_column(Integer)
     total_ms: Mapped[int] = mapped_column(Integer, nullable=False)
-    # "answered", or the type of the error.
+    # "answered", "rewritten" or "blocked" (the reply check), or the type of the error.
     outcome: Mapped[str] = mapped_column(String(60), nullable=False)
 
     __table_args__ = (

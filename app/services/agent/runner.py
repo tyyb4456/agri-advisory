@@ -4,22 +4,33 @@ One turn of the conversation, in a fixed order:
 1. a shared location is saved
 2. an attached photo is analysed, or its saved diagnosis is used again
 3. the agent answers, with two tools: get_weather and save_farmer_profile
-4. the exchange is added to the chat history
+4. the reply is checked for doses and products; a bad one is written again or replaced
+5. the exchange is added to the chat history
 
-Steps 1 and 2 are code, so the model cannot skip them. The history is in Redis
+Steps 1, 2 and 4 are code, so the model cannot skip them. The history is in Redis
 by phone number, so any worker can handle the next message.
 """
 
+import json
+import logging
 import uuid
 
+from celery.exceptions import SoftTimeLimitExceeded
 from langchain.agents import create_agent
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from app.services.agent import llm, memory, vision
 from app.services.agent.metrics import Meter, MeterCalls
 from app.services.agent.profile import load_profile, save_location
 from app.services.agent.prompts import SYSTEM_PROMPT, turn_message
+from app.services.agent.safety import REWRITE_NOTE, SAFE_REPLY, reply_problem
 from app.services.agent.tools import build_tools
+
+logger = logging.getLogger(__name__)
+
+# A refused reply is written again only this early in the turn. The new version
+# may take 25 seconds, and the whole turn has 60.
+REWRITE_BEFORE = 25  # seconds
 
 
 class EmptyAgentReply(RuntimeError):
@@ -57,7 +68,7 @@ def run_agent_turn(
     except Exception as exc:
         meter.save(type(exc).__name__)
         raise
-    meter.save("answered")
+    meter.save(meter.outcome)
     return reply
 
 
@@ -102,9 +113,43 @@ def _run(
     reply = _final_text(result.get("messages", [])[len(messages):])
     if not reply:
         raise EmptyAgentReply("Agent returned no text")
+    reply = _checked(reply, messages, meter)
 
     memory.save_history(phone, " ".join(remembered) or "[empty message]", reply)
     return reply
+
+
+def _checked(reply: str, messages: list, meter: Meter) -> str:
+    """The reply if it is safe to send, or a new version, or SAFE_REPLY."""
+    problem = reply_problem(reply)
+    if problem is None:
+        return reply
+    # Only the kind of problem: the reply itself is private.
+    logger.warning(f"A reply was refused: it has a {problem}")
+
+    if meter.seconds() < REWRITE_BEFORE:
+        try:
+            meter.count_call()
+            answer = llm.vision_model().invoke([
+                SystemMessage(content=SYSTEM_PROMPT),
+                *messages,
+                AIMessage(content=reply),
+                HumanMessage(content=json.dumps({"app_note": REWRITE_NOTE})),
+            ])
+            meter.add_tokens(answer)
+            second = llm.content_to_text(answer.content).strip()
+            if second and reply_problem(second) is None:
+                meter.outcome = "rewritten"
+                return second
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception as exc:
+            # The farmer still gets the safe reply, so the turn is not repeated.
+            logger.warning(f"A refused reply could not be written again: {type(exc).__name__}")
+
+    logger.warning("The safe reply was used instead")
+    meter.outcome = "blocked"
+    return SAFE_REPLY
 
 
 def _final_text(messages: list) -> str:

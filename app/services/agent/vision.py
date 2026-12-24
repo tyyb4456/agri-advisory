@@ -5,7 +5,6 @@ runs; the agent only gets the checked result.
 
 import base64
 import logging
-import re
 import time
 import uuid
 from typing import Annotated, Literal
@@ -24,6 +23,7 @@ from app.models.detection import Detection
 from app.services import media
 from app.services.agent import llm
 from app.services.agent.metrics import Meter
+from app.services.agent.safety import diagnosis_problem
 from app.services.images import NotAPhoto, check_photo
 
 logger = logging.getLogger(__name__)
@@ -34,36 +34,6 @@ SECOND_TRY_BEFORE = 20  # seconds
 
 
 # ── What a diagnosis may say ──────────────────────────────────
-
-_DIGIT = "[0-9٠-٩۰-۹]"
-_FORBIDDEN = [
-    # Amounts: "200 ml", "2.5 g/L", "1 bag", "40%", also in Urdu.
-    re.compile(
-        rf"{_DIGIT}[\s-]*(?:%|٪|(?:percent|ml|millilit\w*|l|lit(?:er|re)s?|cc|mg|g|gm|gms|grams?"
-        r"|kg|kgs|kilo\w*|oz|ounces?|lbs?|pounds?|ppm|bags?|sachets?|tbsp|tsp|tablespoons?"
-        r"|teaspoons?)\b|فیصد|ملی|لیٹر|گرام|کلو|بوری|چمچ)", re.I,
-    ),
-    re.compile(r"\b(?:ppm|per (?:acre|hectare|lit(?:er|re)|tank)|every \d+ days?)\b|فی (?:ایکڑ|لیٹر)", re.I),
-    # Active ingredients, mostly by their endings.
-    re.compile(
-        r"\b\w{2,}(?:conazole|strobin|thrin|cloprid|thiram|cozeb|zineb|maneb|phos|fos|mectin"
-        r"|benzuron|fenuron)\b", re.I,
-    ),
-    re.compile(
-        r"\b(?:carbendazim|metalaxyl|chlorothalonil|captan|copper oxychloride|bordeaux|glyphosate"
-        r"|paraquat|atrazine|fipronil|acetamiprid|spinosad|buprofezin|pymetrozine|malathion"
-        r"|dimethoate|acephate|carbofuran|thiamethoxam|chlorantraniliprole|2,4-d"
-        r"|nativo|amistar|topsin|ridomil|confidor|roundup|polytrin|karate)\b", re.I,
-    ),
-    re.compile(r"\bTilt\b"),
-    # Nothing measures these.
-    re.compile(r"\bNDVI\b|\bhealth score\b", re.I),
-]
-
-
-def _is_forbidden(text: str) -> bool:
-    return any(pattern.search(text) for pattern in _FORBIDDEN)
-
 
 def _text(limit: int):
     return Annotated[
@@ -94,7 +64,7 @@ class Diagnosis(BaseModel):
         elif self.disease_name is None:
             raise ValueError("a disease without a name")
         texts = [self.disease_name or "", self.description, *self.symptoms_observed]
-        if any(_is_forbidden(text) for text in texts):
+        if any(diagnosis_problem(text) for text in texts):
             raise ValueError("a dose, percentage, product or score in the text")
         return self
 

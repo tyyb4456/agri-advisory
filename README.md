@@ -4,7 +4,7 @@ The backend of an AI advisory service for smallholder farmers in Punjab. Farmers
 
 What it does **not** do:
 
-- It gives no product names, doses or mixing rates. The agent is told to send those questions to the product label or an extension worker.
+- It gives no product names, doses or mixing rates. The agent sends those questions to the product label or an extension worker, and code checks every reply. No list of products is complete, so an unknown brand name can still pass.
 - It has no satellite data and no field health score.
 - It has no knowledge base. The advice comes from the Gemini model and can be wrong.
 - It cannot listen to voice notes. The farmer gets a short explanation.
@@ -43,6 +43,8 @@ WhatsApp Cloud API ──► FastAPI webhook ──► PostgreSQL (whatsapp_mess
         │                            get_weather           (Open-Meteo)
         │                            save_farmer_profile   (registration and changes)
         ▼
+  4. check the reply               code: no doses, products or scores
+        ▼
   WhatsApp reply (saved before it is sent)
 
 Celery Beat
@@ -61,6 +63,7 @@ One farmer's messages are answered one at a time, in the order they were written
 
 - **Photo:** always analysed before the agent runs. The result must have the right form and may not contain a dose, a percentage or a known product, or it is refused. It is saved in the `detections` table; the WhatsApp photo is never stored. A retry uses the saved result again.
 - **Unusable photo** (dead link, not a photo, no valid diagnosis): the farmer is asked for a new one.
+- **Reply check:** code looks for doses, products, spray intervals and invented percentages in the final reply. A bad reply is written again once, if there is time. If that fails too, the farmer gets a fixed safe reply.
 - **Location:** always saved on the farmer's field. If they are not registered yet, it is used when they register.
 - **New farmer:** the agent asks for name, district and crop in the chat and saves the profile.
 - **Farmer text is data:** names, villages and messages are sent to the model as JSON values, never as part of its instructions.
@@ -121,6 +124,7 @@ agri-advisory/
 │   │   │   ├── runner.py          # One turn, start here
 │   │   │   ├── llm.py             # The Gemini models
 │   │   │   ├── vision.py          # Photo analysis and its checks
+│   │   │   ├── safety.py          # Finds doses and products in what Gemini wrote
 │   │   │   ├── prompts.py         # What the agent is told
 │   │   │   ├── tools.py           # get_weather, save_farmer_profile
 │   │   │   ├── profile.py         # Profile and location in the database

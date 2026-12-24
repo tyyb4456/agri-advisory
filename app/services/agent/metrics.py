@@ -26,6 +26,8 @@ class Meter:
         self.channel = channel
         self.has_photo = has_photo
         self.photo_reused = False
+        # Of a turn that ends well: answered, rewritten or blocked (see runner._checked).
+        self.outcome = "answered"
         self.photo_ms: int | None = None
         self.calls = self.input_tokens = self.output_tokens = 0
 
