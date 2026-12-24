@@ -4,7 +4,7 @@ The backend of an AI advisory service for smallholder farmers in Punjab. Farmers
 
 What it does **not** do:
 
-- It gives no product names, doses or mixing rates. The agent sends those questions to the product label or an extension worker, and code checks every reply. No list of products is complete, so an unknown brand name can still pass.
+- It gives no product names, doses or mixing rates, unless an expert approved them (see [Approved Doses](#approved-doses); off and empty at the start). The agent sends those questions to the product label or an extension worker, and code checks every reply. No list of products is complete, so an unknown brand name can still pass.
 - It has no satellite data and no field health score.
 - It has no knowledge base. The advice comes from the Gemini model and can be wrong.
 - It cannot listen to voice notes. The farmer gets a short explanation.
@@ -23,6 +23,7 @@ What it does **not** do:
 - [Environment Variables](#environment-variables)
 - [API Reference](#api-reference)
 - [WhatsApp Webhook Setup](#whatsapp-webhook-setup)
+- [Approved Doses](#approved-doses)
 - [Cost and Speed](#cost-and-speed)
 - [Tests](#tests)
 
@@ -110,12 +111,14 @@ agri-advisory/
 │   ├── manage_user.py             # Command: disable, enable, role, logout
 │   ├── api/
 │   │   ├── queueing.py            # Limits and queue for web questions
+│   │   ├── uploads.py             # Reads a file up to a limit
 │   │   └── routes/
 │   │       ├── auth.py            # Login, logout, create users
 │   │       ├── farmers.py         # Farmers
 │   │       ├── fields.py          # Fields
 │   │       ├── advisory.py        # Questions, history and answers
 │   │       ├── detections.py      # Photo upload
+│   │       ├── treatments.py      # Approved doses: import, approve, retire
 │   │       ├── dashboard.py       # Lists and numbers for extension workers
 │   │       └── webhooks.py        # WhatsApp webhook
 │   ├── core/                      # Settings, security, limits, logs, health checks
@@ -125,6 +128,7 @@ agri-advisory/
 │   │   │   ├── llm.py             # The Gemini models
 │   │   │   ├── vision.py          # Photo analysis and its checks
 │   │   │   ├── safety.py          # Finds doses and products in what Gemini wrote
+│   │   │   ├── treatments.py      # Puts approved doses into the reply
 │   │   │   ├── prompts.py         # What the agent is told
 │   │   │   ├── tools.py           # get_weather, save_farmer_profile
 │   │   │   ├── profile.py         # Profile and location in the database
@@ -323,6 +327,10 @@ REDIS_PASSWORD=
 # where others can reach the API.
 FARMER_PORTAL_ENABLED=false
 
+# ── Approved doses ────────────────────────────────────────────
+# Lets the agent show doses, but only approved rows of the treatments table.
+APPROVED_DOSES_ENABLED=false
+
 # ── Limits ────────────────────────────────────────────────────
 PHONE_MESSAGES_PER_HOUR=20
 GEMINI_DAILY_CALLS_PER_FARMER=100
@@ -401,6 +409,10 @@ Phone numbers may be sent in any common form (`+92 300-123 4567`, `03001234567`)
 | `GET` | `/advisory/farmer/{phone}` | Portal | A farmer's advisory history |
 | `GET` | `/advisory/farmer/{phone}/{id}` | Portal | One advisory in full. Also for polling: wait until `status` is `completed` or `failed` |
 | `POST` | `/detections/scan` | Portal | Upload a crop photo for analysis |
+| `GET` | `/treatments/` | Extension Worker | Reviewed doses, by `status` and `crop` |
+| `POST` | `/treatments/import` | Admin | Import a CSV file. Every row becomes a draft |
+| `POST` | `/treatments/{id}/approve` | Admin | Approve a draft. Body: `{"reviewer": "name of the expert"}` |
+| `POST` | `/treatments/{id}/retire` | Admin | Stop using a row |
 | `POST` | `/webhooks/webhook` | Meta signature | Incoming WhatsApp messages |
 | `GET` | `/webhooks/webhook` | Verify token | Webhook verification |
 
@@ -436,6 +448,25 @@ Then in the Meta Developer Console:
 2. Set the Webhook URL to: `https://<your-ngrok-id>.ngrok.io/api/v1/webhooks/webhook`
 3. Set the Verify Token to the value of `WHATSAPP_VERIFY_TOKEN` in your `.env`
 4. Subscribe to the `messages` webhook field
+
+---
+
+## Approved Doses
+
+The `treatments` table is empty. To give doses to farmers:
+
+1. Get the data from an agronomist or an official source, as a CSV file (UTF-8) with exactly these columns. Only `aliases` may be blank; separate several names with `;`. `waiting_days` is the time between the last spray and the harvest, and 0 hides it.
+
+   ```
+   crop,problem,aliases,product,dose_ur,dose_en,waiting_days,source,source_date
+   ```
+
+   `crop` is wheat, cotton, rice, sugarcane or maize. `problem` is the English name of the disease or pest. `source_date` looks like 2026-01-31.
+2. An admin sends it to `POST /treatments/import`. One bad line stops the whole file, and the answer says which line.
+3. The expert compares every draft with its source. Then an admin approves it with the expert's name.
+4. Set `APPROVED_DOSES_ENABLED=true` and restart.
+
+Rows cannot be edited. To correct one, retire it and import the new version. The model never sees a product or a dose: it names a number, and code puts the approved text into the reply. After a photo, only a row for that diagnosis is used, and none if the confidence is low.
 
 ---
 

@@ -71,6 +71,10 @@ class Settings(BaseSettings):
     # can use them. Keep this off wherever the API can be reached by others.
     FARMER_PORTAL_ENABLED: bool = False
 
+    # The agent may show doses from the treatments table, but only approved rows.
+    # Off: the farmer is always sent to the label or an extension worker.
+    APPROVED_DOSES_ENABLED: bool = False
+
     # Conversation history, counters and locks.
     # Default matches docker-compose; override in .env for production
     REDIS_URL: str = "redis://localhost:6379/0"

@@ -46,9 +46,13 @@ def columns(conn, table):
     return {column["name"] for column in sa.inspect(conn).get_columns(table)}
 
 
-def test_phase7_is_the_only_head():
+# In order. Each is tested up, down and up again below.
+PHASE8 = ["5a1c7e3d9b20"]
+
+
+def test_there_is_one_head():
     scripts = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
-    assert scripts.get_heads() == [PHASE7_REVISION]
+    assert scripts.get_heads() == [PHASE8[-1]]
 
 
 def test_phase3_matches_the_models_and_can_be_undone(tmp_path):
@@ -275,6 +279,67 @@ def test_phase7_matches_the_models_and_can_be_undone(tmp_path):
             ]
 
 
+def test_phase8_matches_the_models_and_can_be_undone(tmp_path):
+    from sqlalchemy import event
+
+    phase4, phase5, phase7 = load(PHASE4), load(PHASE5), load(PHASE7)
+    steps = [
+        load(next((ROOT / "alembic/versions").glob(f"{revision}_*.py"))) for revision in PHASE8
+    ]
+    engine = sa.create_engine(f"sqlite:///{(tmp_path / 'm.db').as_posix()}")
+
+    @event.listens_for(engine, "connect")
+    def fast(connection, _record):
+        connection.execute("PRAGMA synchronous=OFF")
+
+    def picture(conn):
+        """Everything the tests compare, for every table."""
+        return {
+            table: (columns(conn, table), indexes(conn, table), checks(conn, table))
+            for table in sa.inspect(conn).get_table_names()
+        }
+
+    with engine.begin() as conn:
+        for statement in PHASE3_SCHEMA.read_text(encoding="utf-8").split(";"):
+            body = "\n".join(
+                line for line in statement.splitlines() if not line.startswith("--")
+            ).strip()
+            if body:
+                conn.exec_driver_sql(body)
+
+        def step(function):
+            with Operations.context(MigrationContext.configure(conn)):
+                function()
+
+        for earlier in (phase4, phase5, phase7):
+            step(earlier.upgrade)
+        conn.exec_driver_sql(
+            "INSERT INTO farmers (id, phone_number, name, preferred_language, is_active, "
+            "created_at, updated_at) VALUES ('f1', '+923001234567', 'Ali', 'ur', 1, "
+            "'2026-12-01', '2026-12-01')"
+        )
+        pictures = [picture(conn)]
+        for migration in steps:
+            step(migration.upgrade)
+            pictures.append(picture(conn))
+            step(migration.downgrade)
+            assert picture(conn) == pictures[-2], migration.revision
+            step(migration.upgrade)
+            assert picture(conn) == pictures[-1], migration.revision
+        # All the way down and up again, with the farmer still there.
+        for migration in reversed(steps):
+            step(migration.downgrade)
+        assert picture(conn) == pictures[0]
+        for migration in steps:
+            step(migration.upgrade)
+        assert conn.exec_driver_sql("SELECT name FROM farmers").all() == [("Ali",)]
+
+        for name, table in Base.metadata.tables.items():
+            assert columns(conn, name) == {c.name for c in table.columns}, name
+            assert indexes(conn, name) == {i.name for i in table.indexes}, name
+            assert checks(conn, name) == model_checks(name), name
+
+
 def test_old_downgrades_name_what_they_drop():
     """m15: a downgrade cannot drop a constraint it does not name."""
     source = (ROOT / "alembic/versions/cec474569e17_add_indexes_and_detections_table.py").read_text()
@@ -317,6 +382,8 @@ def test_every_migration_runs_both_ways_on_an_empty_postgres_database():
     alembic("downgrade", "base")
     alembic("upgrade", "head")
     alembic("downgrade", "base")
+    alembic("upgrade", "head")
+    alembic("downgrade", PHASE7_REVISION)
     alembic("upgrade", "head")
     alembic("downgrade", PHASE5_REVISION)
     alembic("upgrade", "head")

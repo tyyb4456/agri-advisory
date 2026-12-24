@@ -5,9 +5,10 @@ One turn of the conversation, in a fixed order:
 2. an attached photo is analysed, or its saved diagnosis is used again
 3. the agent answers, with two tools: get_weather and save_farmer_profile
 4. the reply is checked for doses and products; a bad one is written again or replaced
-5. the exchange is added to the chat history
+5. an approved treatment is put in where the agent asked for it
+6. the exchange is added to the chat history
 
-Steps 1, 2 and 4 are code, so the model cannot skip them. The history is in Redis
+Steps 1, 2, 4 and 5 are code, so the model cannot skip them. The history is in Redis
 by phone number, so any worker can handle the next message.
 """
 
@@ -19,7 +20,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-from app.services.agent import llm, memory, vision
+from app.services.agent import llm, memory, treatments, vision
 from app.services.agent.metrics import Meter, MeterCalls
 from app.services.agent.profile import load_profile, save_location
 from app.services.agent.prompts import SYSTEM_PROMPT, turn_message
@@ -98,6 +99,7 @@ def _run(
         )
         remembered.append("[photo attached]")
 
+    rows = treatments.offered(profile, photo)
     agent = create_agent(
         model=llm.agent_model(),
         tools=build_tools(phone),
@@ -106,7 +108,9 @@ def _run(
     )
     messages = [
         *memory.load_history(phone),
-        HumanMessage(content=turn_message(profile, text, photo, location)),
+        HumanMessage(content=turn_message(
+            profile, text, photo, location, treatments.for_the_model(rows)
+        )),
     ]
     result = agent.invoke({"messages": messages}, config={"recursion_limit": 12})
 
@@ -115,13 +119,17 @@ def _run(
         raise EmptyAgentReply("Agent returned no text")
     reply = _checked(reply, messages, meter)
 
-    memory.save_history(phone, " ".join(remembered) or "[empty message]", reply)
+    reply, history = treatments.fill_in(reply, rows)
+    if not reply:
+        raise EmptyAgentReply("The reply had only an unknown treatment")
+
+    memory.save_history(phone, " ".join(remembered) or "[empty message]", history)
     return reply
 
 
 def _checked(reply: str, messages: list, meter: Meter) -> str:
     """The reply if it is safe to send, or a new version, or SAFE_REPLY."""
-    problem = reply_problem(reply)
+    problem = reply_problem(treatments.without_markers(reply))
     if problem is None:
         return reply
     # Only the kind of problem: the reply itself is private.
@@ -138,7 +146,7 @@ def _checked(reply: str, messages: list, meter: Meter) -> str:
             ])
             meter.add_tokens(answer)
             second = llm.content_to_text(answer.content).strip()
-            if second and reply_problem(second) is None:
+            if second and reply_problem(treatments.without_markers(second)) is None:
                 meter.outcome = "rewritten"
                 return second
         except SoftTimeLimitExceeded:

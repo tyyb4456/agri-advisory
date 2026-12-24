@@ -95,7 +95,7 @@ def _one_line(value):
     return " ".join("".join(kept).split())
 
 
-def _line(max_length: int):
+def line(max_length: int):
     return Annotated[_text(max_length), BeforeValidator(_one_line)]
 
 
@@ -106,8 +106,8 @@ def _text(max_length: int, min_length: int = 1):
     ]
 
 
-Name = _line(100)              # farmer, field, village, district: VARCHAR(100)
-ShortText = _line(50)          # soil type, irrigation method: VARCHAR(50)
+Name = line(100)              # farmer, field, village, district: VARCHAR(100)
+ShortText = line(50)          # soil type, irrigation method: VARCHAR(50)
 MAX_QUERY_LENGTH = 2000
 QueryText = _text(MAX_QUERY_LENGTH)
 

@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.queueing import check_web_usage, queue_web_advisory
+from app.api.uploads import read_limited
 from app.core.dependencies import get_db, get_redis, require_farmer_portal
 from app.core.rate_limit import disease_scan_limit
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
@@ -19,24 +20,6 @@ from app.services.images import MAX_IMAGE_BYTES, NotAPhoto, check_photo
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-
-CHUNK_BYTES = 64 * 1024
-
-
-async def read_limited(upload: UploadFile, limit: int = MAX_IMAGE_BYTES) -> bytes:
-    """
-    Read an upload in chunks and stop as soon as it passes the limit.
-
-    Starlette has already saved the upload to a temporary file by now, so this
-    limits memory, not the upload itself. A proxy limit is needed for that.
-    """
-    data = bytearray()
-    while chunk := await upload.read(CHUNK_BYTES):
-        data += chunk
-        if len(data) > limit:
-            raise HTTPException(status_code=413, detail="Image too large (max 10 MB)")
-    return bytes(data)
-
 
 @router.post(
     "/scan",
@@ -58,7 +41,7 @@ async def scan_crop_image(
     is 404. Rate-limited to cap the cost of the analysis. Poll the result at
     /advisory/farmer/{phone}/{id}.
     """
-    img_bytes = await read_limited(image)
+    img_bytes = await read_limited(image, MAX_IMAGE_BYTES, "Image too large (max 10 MB)")
     try:
         media_type = check_photo(img_bytes)
     except NotAPhoto as exc:

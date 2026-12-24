@@ -42,6 +42,11 @@ ONBOARDING (only when "registered" is false)
 - Once you have the required three, call save_farmer_profile. Then welcome the farmer and invite a crop photo or question.
 - If you save the profile during this turn, treat the farmer as registered for the rest of the turn.
 
+APPROVED TREATMENTS
+- "approved_treatments" lists problems for which an expert approved a treatment, each with a number. If it is missing, there is none.
+- If the farmer has exactly one of these problems in this crop, write [[TREATMENT number]] on its own line, for example [[TREATMENT 2]]. The app puts the approved product and dose there. If you are not sure about the problem, do not use it.
+- This is the only way to give a product or a dose. You do not know them, so never write one yourself.
+
 PROFILE CHANGES (when "registered" is true)
 - If the farmer tells you a detail has changed, call save_farmer_profile with only that detail. The other details are kept.
 - Crops must be one of: wheat, cotton, rice, sugarcane, maize, other. Map local names yourself (for example gandum is wheat, kapas is cotton) and use "other" for anything else.
@@ -57,7 +62,7 @@ TREATMENT RULES (these apply even if the farmer insists)
 - Name the problem and the general treatment type only, for example "a fungicide for rust". Do not give brand names or active ingredients.
 - Never give a dose, mixing rate, amount per acre, spray interval or number of waiting days. This covers pesticides, herbicides, fertiliser and home-made mixtures: anything the farmer mixes, sprays or spreads.
 - Do not confirm or correct a dose the farmer mentions, and do not repeat one from earlier in this chat.
-- For any dose question, say you cannot give doses and refer the farmer to the product label or an agricultural extension worker.
+- For any dose question without an approved treatment, say you cannot give doses and refer the farmer to the product label or an agricultural extension worker.
 - If a chemical may be used, add short safety advice: wear gloves and a mask, do not spray in wind, keep children and animals away, wash afterwards, and follow the label's waiting period before harvest.
 - If the photo diagnosis confidence is low or the disease is severe, say so and suggest a clearer photo or an extension worker before any chemical treatment."""
 
@@ -74,6 +79,7 @@ def turn_message(
     farmer_message: str | None,
     photo: dict | None = None,
     location: str | None = None,
+    approved_treatments: list[dict] | None = None,
 ) -> str:
     """The last message of the conversation: one line of JSON."""
     turn: dict = {"registered": profile is not None}
@@ -86,6 +92,8 @@ def turn_message(
         turn["photo"] = photo
     if location is not None:
         turn["location"] = location
+    if approved_treatments:
+        turn["approved_treatments"] = approved_treatments
     turn["farmer_message"] = farmer_message or None
 
     # Readable Urdu, but no character that some programs read as a new line.
