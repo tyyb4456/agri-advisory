@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from app.core.config import Settings
-from test_access_control import PORTAL, PUBLIC, all_routes
+from test_access_control import FARMER, PORTAL_LOGIN, PUBLIC, all_routes
 
 ROOT = Path(__file__).resolve().parent.parent
 README = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -30,10 +30,12 @@ def test_the_endpoint_table_is_complete():
 
 
 def test_the_endpoint_table_says_who_may_call():
-    portal = {(m, shape(p)) for m, p in PORTAL}
+    portal = {(m, shape(p)) for m, p in PORTAL_LOGIN}
+    farmer = {(m, shape(p)) for m, p in FARMER}
     public = {(m, shape(p)) for m, p in PUBLIC}
     for route, who in table().items():
         assert (who == "Portal") == (route in portal), route
+        assert (who == "Farmer") == (route in farmer), route
         assert (who in ("Public", "Meta signature", "Verify token")) == (route in public), route
 
 

@@ -5,7 +5,6 @@ from datetime import datetime
 from typing import Optional
 from pydantic import BaseModel
 from app.models.advisory import AdvisoryStatus
-from app.schemas.types import Phone, QueryText
 
 
 class AdvisoryHistoryItem(BaseModel):
@@ -32,9 +31,3 @@ class AdvisoryDetail(BaseModel):
     updated_at: datetime
 
     model_config = {"from_attributes": True}
-
-
-class AdvisoryCreate(BaseModel):
-    """Body for submitting a text-only advisory request (no image)."""
-    farmer_phone: Phone
-    query_text: QueryText

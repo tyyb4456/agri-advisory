@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 import httpx
@@ -51,7 +51,10 @@ class Template:
 
     name: str
     language: str
-    values: tuple[str, ...] = ()      # {{1}}, {{2}}, ... in the body
+    # {{1}}, {{2}}, ... in the body. Not in the repr: names and login codes.
+    values: tuple[str, ...] = field(default=(), repr=False)
+    # The code of an authentication template, for its copy button.
+    button: str | None = field(default=None, repr=False)
 
     def payload(self) -> dict:
         # Meta refuses line breaks, tabs, long gaps and empty values.
@@ -61,6 +64,13 @@ class Template:
             components.append({
                 "type": "body",
                 "parameters": [{"type": "text", "text": value} for value in values],
+            })
+        if self.button is not None:
+            components.append({
+                "type": "button",
+                "sub_type": "url",
+                "index": "0",
+                "parameters": [{"type": "text", "text": self.button}],
             })
         return {
             "name": self.name,

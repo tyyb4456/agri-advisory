@@ -13,6 +13,7 @@ celery_app = Celery(
     include=[
         "app.tasks.advisory_tasks",
         "app.tasks.report_tasks",
+        "app.tasks.login_tasks",
     ]
 )
 
@@ -28,6 +29,7 @@ celery_app.conf.update(
     task_routes={
         "app.tasks.advisory_tasks.process_advisory_request":    {"queue": "advisory"},
         "app.tasks.advisory_tasks.process_farmer_messages":     {"queue": "advisory"},
+        "app.tasks.login_tasks.send_login_code":               {"queue": "advisory"},
         "app.tasks.advisory_tasks.cleanup_stuck_advisories":    {"queue": "default"},
         "app.tasks.advisory_tasks.purge_stale_image_blobs":     {"queue": "default"},
         "app.tasks.report_tasks.generate_weekly_farmer_reports":   {"queue": "default"},

@@ -2,55 +2,16 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
-from app.core.dependencies import get_db, require_extension_worker, require_farmer_portal
-from app.core.rate_limit import add_field_limit
+from app.core.dependencies import get_db, require_extension_worker
 from app.models.field import Field
-from app.models.farmer import Farmer
-from app.schemas.field import FieldCreate, FieldResponse
+from app.schemas.field import FieldResponse
 from app.schemas.types import Phone
 
 router = APIRouter()
-
-
-@router.post(
-    "/",
-    response_model=FieldResponse,
-    status_code=201,
-    dependencies=[Depends(require_farmer_portal), Depends(add_field_limit)],
-)
-async def create_field(
-    payload: FieldCreate,
-    request: Request,
-    db: AsyncSession = Depends(get_db),
-):
-    """
-    Farmer portal only (off unless FARMER_PORTAL_ENABLED is set), called right
-    after farmer registration. No JWT required, but rate-limited.
-
-    Validates that the farmer_phone actually exists before creating the field,
-    so random phone numbers can't be used to create orphaned field records.
-    """
-    farmer = await db.scalar(
-        select(Farmer.id).where(
-            Farmer.phone_number == payload.farmer_phone,
-            Farmer.is_active == True,
-        )
-    )
-    if not farmer:
-        raise HTTPException(
-            status_code=404,
-            detail="Farmer not found. Register the farmer first.",
-        )
-
-    field = Field(**payload.model_dump())
-    db.add(field)
-    await db.commit()
-    await db.refresh(field)
-    return field
 
 
 @router.get(

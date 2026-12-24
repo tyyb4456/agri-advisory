@@ -6,7 +6,7 @@ from redis.exceptions import ConnectionError as RedisDown
 from sqlalchemy.orm import Session
 
 from app.models.user import User, UserRole
-from fakes import cheap_hash
+from fakes import cheap_hash, farmer_headers
 
 LOGIN = "/api/v1/auth/login"
 PASSWORD = "a-long-password"
@@ -127,7 +127,7 @@ def test_a_counter_without_an_expiry_is_repaired(redis):
     assert redis.ttls["k"] == 60
 
 
-@pytest.mark.parametrize("path", ["login", "scan"])
+@pytest.mark.parametrize("path", ["login", "code"])
 def test_no_redis_means_503_not_unlimited(caller, redis, monkeypatch, portal_on, path):
     async def down(*args, **kwargs):
         raise RedisDown("down")
@@ -135,24 +135,28 @@ def test_no_redis_means_503_not_unlimited(caller, redis, monkeypatch, portal_on,
     for name in ("eval", "incr"):
         monkeypatch.setattr(redis, name, down, raising=False)
     c = caller("203.0.113.9")
-    answer = login(c) if path == "login" else c.post("/api/v1/detections/scan")
+    body = {"phone_number": "+923001234567"}
+    answer = login(c) if path == "login" else c.post("/api/v1/portal/login/code", json=body)
     assert answer.status_code == 503
 
 
 # ── Each limit counts all its uses together ───────────────────
 
-def test_trying_many_phone_numbers_reaches_the_read_limit(caller, portal_on):
+def test_the_portal_counts_per_farmer_and_not_per_address(caller, engine, portal_on):
+    """Many phones share one address on a mobile network."""
     c = caller("203.0.113.9")
-    answers = codes(
-        c.get(f"/api/v1/advisory/farmer/+9230012345{i:02}") for i in range(31)
-    )
-    assert answers == [404] * 30 + [429]
+    ali, sara = farmer_headers(engine), farmer_headers(engine, "+923331112222")
+    url = "/api/v1/portal/advisories"
+    answers = codes(c.get(url, headers=ali) for _ in range(31))
+    assert answers == [200] * 30 + [429]
+    assert c.get(url, headers=sara).status_code == 200
+    assert caller("198.51.100.1").get(url, headers=ali).status_code == 429
 
 
-def test_polling_a_scan_is_limited(caller, portal_on):
-    c = caller("203.0.113.9")
-    url = "/api/v1/advisory/farmer/+923001234567/00000000-0000-0000-0000-0000000000{:02}"
-    answers = codes(c.get(url.format(i)) for i in range(61))
+def test_waiting_for_an_answer_is_limited(caller, engine, portal_on):
+    c, headers = caller("203.0.113.9"), farmer_headers(engine)
+    url = "/api/v1/portal/advisories/00000000-0000-0000-0000-0000000000{:02}"
+    answers = codes(c.get(url.format(i), headers=headers) for i in range(61))
     assert answers == [404] * 60 + [429]
 
 

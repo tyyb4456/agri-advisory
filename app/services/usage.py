@@ -7,8 +7,8 @@ How much one phone number may use, and how much Gemini everybody may use.
   can run up the bill. Every call is counted just before it is made. The caps
   are checked before a turn starts; a turn that has started may finish.
 
-WhatsApp and web use are counted apart. The web portal has no login, so with one
-counter a stranger could use up a farmer's WhatsApp limit.
+WhatsApp and web use are counted apart, so that using the portal does not use up
+a farmer's WhatsApp limit.
 """
 
 import enum
@@ -70,7 +70,7 @@ NOTICES = {
 
 # ── Keys ──────────────────────────────────────────────────────
 
-def _day(now: datetime) -> str:
+def pakistan_day(now: datetime) -> str:
     return in_pakistan(now).strftime("%Y-%m-%d")
 
 
@@ -86,11 +86,11 @@ def messages_key(channel: str, phone: str) -> str:
 
 
 def farmer_key(channel: str, phone: str, now: datetime) -> str:
-    return f"gemini:calls:{channel}:{phone}:{_day(now)}"
+    return f"gemini:calls:{channel}:{phone}:{pakistan_day(now)}"
 
 
 def total_key(now: datetime) -> str:
-    return f"gemini:calls:all:{_day(now)}"
+    return f"gemini:calls:all:{pakistan_day(now)}"
 
 
 # ── Gemini calls ──────────────────────────────────────────────
@@ -140,7 +140,7 @@ def claim_notice(
     The key holds the message's id, so a retry of the same message still gets
     it when the first try failed after this point.
     """
-    period = "" if limit is Limit.hourly else f":{_day(now)}"
+    period = "" if limit is Limit.hourly else f":{pakistan_day(now)}"
     key = f"limit:notice:{limit.name}:{phone}{period}"
     if client.set(key, message_id, nx=True, ex=seconds):
         return True

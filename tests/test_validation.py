@@ -5,12 +5,13 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.security import create_registration_token
 from app.models.advisory import AdvisoryRequest
 from app.models.farmer import Farmer
 from app.models.field import Field
 from app.models.user import UserRole
 from app.services.whatsapp import extract_messages
-from fakes import WEBHOOK, login_headers, sign, whatsapp_payload
+from fakes import WEBHOOK, farmer_headers, login_headers, sign, whatsapp_payload
 
 PHONE = "+923001234567"
 
@@ -74,27 +75,6 @@ def test_whatsapp_numbers_keep_their_current_form():
     assert message["from_number"] == PHONE
 
 
-def test_a_farmer_registered_with_spaces_is_the_same_farmer_on_whatsapp(
-    client, engine, portal_on
-):
-    response = client.post(
-        "/api/v1/farmers/", json={"phone_number": "+92 300-123 4567", "name": "Ali"}
-    )
-    assert response.status_code == 201
-    assert response.json()["phone_number"] == PHONE
-    assert farmers(engine) == [PHONE]
-
-    [message] = extract_messages(whatsapp_payload(phone=PHONE))
-    assert message["from_number"] == PHONE
-
-    check = client.get("/api/v1/farmers/check", params={"phone": "03001234567"})
-    assert check.json() == {"exists": True}
-    again = client.post(
-        "/api/v1/farmers/", json={"phone_number": "03001234567", "name": "Ali"}
-    )
-    assert again.status_code == 409
-
-
 def test_a_whatsapp_sender_that_is_not_a_phone_number_is_skipped():
     payload = whatsapp_payload(phone="+923001234567")
     payload["entry"][0]["changes"][0]["value"]["messages"][0]["from"] = "not-a-number"
@@ -106,8 +86,6 @@ def test_a_whatsapp_sender_that_is_not_a_phone_number_is_skipped():
 @pytest.mark.parametrize(
     "change",
     [
-        {"phone_number": "+92300123456789012345678901"},   # 30 characters
-        {"phone_number": "hello"},
         {"name": ""},
         {"name": "x" * 101},
         {"village": "x" * 101},
@@ -119,23 +97,33 @@ def test_a_whatsapp_sender_that_is_not_a_phone_number_is_skipped():
     ],
 )
 def test_bad_farmer_details_are_refused(client, engine, portal_on, change):
-    body = {"phone_number": PHONE, "name": "Ali", **change}
-    response = client.post("/api/v1/farmers/", json=body)
+    body = {"name": "Ali", **change}
+    headers = {"Authorization": f"Bearer {create_registration_token(PHONE)}"}
+    response = client.post("/api/v1/portal/me", json=body, headers=headers)
     assert response.status_code == 422
     assert farmers(engine) == []
 
 
 def test_good_farmer_details_are_stored_cleaned(client, engine, portal_on):
     body = {
-        "phone_number": PHONE,
         "name": "  Ali  ",
         "preferred_language": "en",
         "crop_profile": {"crops": ["Wheat"], "area_ha": 2.5},
     }
-    response = client.post("/api/v1/farmers/", json=body)
+    headers = {"Authorization": f"Bearer {create_registration_token(PHONE)}"}
+    response = client.post("/api/v1/portal/me", json=body, headers=headers)
     assert response.status_code == 201
-    assert response.json()["name"] == "Ali"
-    assert response.json()["crop_profile"] == {"crops": ["wheat"], "area_ha": 2.5}
+    saved = response.json()["farmer"]
+    assert (saved["name"], saved["phone_number"]) == ("Ali", PHONE)
+    assert saved["crop_profile"] == {"crops": ["wheat"], "area_ha": 2.5}
+
+
+@pytest.mark.parametrize("change", [
+    {"name": None}, {"name": " "}, {"preferred_language": None}, {"district": "x" * 101},
+])
+def test_bad_profile_changes_are_refused(client, engine, farmer, portal_on, change):
+    headers = farmer_headers(engine, PHONE)
+    assert client.patch("/api/v1/portal/me", json=change, headers=headers).status_code == 422
 
 
 # ── Fields ────────────────────────────────────────────────────
@@ -152,21 +140,29 @@ def test_good_farmer_details_are_stored_cleaned(client, engine, portal_on):
         {"crop_type": "gandum/unicorn"},
         {"name": "x" * 101},
         {"soil_type": "x" * 51},
-        {"farmer_phone": "+92300123456789012345678901"},
     ],
 )
 def test_bad_field_details_are_refused(client, engine, farmer, portal_on, change):
-    body = {"farmer_phone": PHONE, "name": "North", "crop_type": "wheat", **change}
-    response = client.post("/api/v1/fields/", json=body)
+    body = {"name": "North", "crop_type": "wheat", **change}
+    headers = farmer_headers(engine, PHONE)
+    response = client.post("/api/v1/portal/fields", json=body, headers=headers)
     assert response.status_code == 422
     assert fields(engine) == []
 
 
-def test_a_field_for_a_spaced_phone_belongs_to_the_farmer(client, engine, farmer, portal_on):
-    body = {"farmer_phone": "+92 300 1234567", "name": "North", "crop_type": "wheat"}
-    response = client.post("/api/v1/fields/", json=body)
-    assert response.status_code == 201
-    assert [field.farmer_phone for field in fields(engine)] == [PHONE]
+@pytest.mark.parametrize("change", [
+    {"latitude": 31.5}, {"latitude": 31.5, "longitude": None}, {"name": None},
+    {"crop_type": None}, {"crop_type": "gold"}, {"area_ha": -1},
+])
+def test_bad_field_changes_are_refused(client, engine, farmer, portal_on, change):
+    with Session(engine) as db:
+        db.add(Field(farmer_phone=PHONE, name="North", crop_type="wheat", latitude=1, longitude=2))
+        db.commit()
+    [field] = fields(engine)
+    url = f"/api/v1/portal/fields/{field.id}"
+    assert client.patch(url, json=change, headers=farmer_headers(engine)).status_code == 422
+    [same] = fields(engine)
+    assert (same.name, same.latitude, same.longitude) == ("North", 1, 2)
 
 
 # ── Questions ─────────────────────────────────────────────────
@@ -174,7 +170,7 @@ def test_a_field_for_a_spaced_phone_belongs_to_the_farmer(client, engine, farmer
 @pytest.mark.parametrize("text", ["", "   ", "x" * 2001])
 def test_bad_questions_are_refused(client, engine, farmer, portal_on, text):
     response = client.post(
-        "/api/v1/advisory/", json={"farmer_phone": PHONE, "query_text": text}
+        "/api/v1/portal/advisories", json={"query_text": text}, headers=farmer_headers(engine)
     )
     assert response.status_code == 422
     with Session(engine) as db:
@@ -214,14 +210,13 @@ def test_deleting_a_field_with_a_bad_id_is_refused(client, admin):
 @pytest.mark.parametrize(
     "path",
     [
-        f"/api/v1/advisory/farmer/{PHONE}/not-a-uuid",
-        "/api/v1/advisory/farmer/not-a-phone",
-        f"/api/v1/advisory/farmer/{PHONE}?limit=-1",
-        "/api/v1/farmers/check?phone=not-a-phone",
+        "/api/v1/portal/advisories/not-a-uuid",
+        "/api/v1/portal/advisories?limit=-1",
+        "/api/v1/portal/advisories?limit=51",
     ],
 )
-def test_bad_ids_and_limits_on_the_portal_are_refused(client, farmer, portal_on, path):
-    assert client.get(path).status_code == 422
+def test_bad_ids_and_limits_on_the_portal_are_refused(client, engine, farmer, portal_on, path):
+    assert client.get(path, headers=farmer_headers(engine)).status_code == 422
 
 
 # ── Webhook ───────────────────────────────────────────────────
@@ -271,7 +266,7 @@ def routes():
 
 @pytest.mark.parametrize("method, path", routes())
 def test_no_route_answers_bad_input_with_a_500(
-    client, admin, farmer, portal_on, monkeypatch, method, path
+    client, engine, admin, farmer, portal_on, monkeypatch, method, path
 ):
     import re
 
@@ -287,11 +282,14 @@ def test_no_route_answers_bad_input_with_a_500(
     tries = [
         dict(params={"limit": "-1", "offset": "abc", "days": "x", "phone": GARBAGE}),
         dict(json=[1, 2]),
-        dict(json={"farmer_phone": GARBAGE, "phone_number": GARBAGE, "name": GARBAGE}),
+        dict(json={"farmer_phone": GARBAGE, "phone_number": GARBAGE, "name": GARBAGE, "code": GARBAGE}),
         dict(content=b"\xff\xfe not json", headers={"Content-Type": "application/json"}),
         dict(data={"farmer_phone": GARBAGE}, files={"image": ("a.jpg", b"x" * 100, "image/jpeg")}),
     ]
+    who = farmer_headers(engine) if "/portal/" in path else admin
+    if (method, path) == ("POST", "/api/v1/portal/me"):
+        who = {"Authorization": f"Bearer {create_registration_token(PHONE)}"}
     for extra in tries:
-        headers = {**admin, **extra.pop("headers", {})}
+        headers = {**who, **extra.pop("headers", {})}
         response = client.request(method, url, headers=headers, **extra)
         assert response.status_code < 500, (method, url, extra, response.text)

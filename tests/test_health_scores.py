@@ -17,6 +17,8 @@ from app.models.field import Field
 from app.models.user import User, UserRole
 from app.services.agent import prompts, tools as agent_tools
 
+from fakes import farmer_headers
+
 PHONE = "+923001234567"
 OLD_SCORE = 0.2345
 WEATHER = {
@@ -150,10 +152,11 @@ def test_fields_endpoints_have_no_scores(get, field_id):
         }
 
 
-def test_new_field_keeps_the_same_response_fields(client, field_id, portal_on):
+def test_new_field_keeps_the_same_response_fields(client, engine, field_id, portal_on):
     response = client.post(
-        "/api/v1/fields/",
-        json={"farmer_phone": PHONE, "name": "Second", "crop_type": "rice"},
+        "/api/v1/portal/fields",
+        json={"name": "Second", "crop_type": "rice"},
+        headers=farmer_headers(engine, PHONE),
     )
     assert response.status_code == 201
     assert pick(response.json(), "ndvi_score", "ndvi_updated_at") == {

@@ -20,7 +20,7 @@ from app.models.farmer import Farmer
 from app.models.whatsapp_message import MessageStatus, WhatsAppMessage
 from app.services.agent import llm as agent_llm, memory, runner
 from app.tasks import advisory_tasks
-from fakes import FakeQueue, image_bytes
+from fakes import FakeQueue, farmer_headers, image_bytes
 from test_advisory_failures import FakeLLM
 
 PHONE = "+923001234567"
@@ -343,12 +343,13 @@ def test_a_message_waits_while_redis_is_down(limits, write, agent, sent, worker_
 
 # ── Web ───────────────────────────────────────────────────────
 
-def ask(client, phone=PHONE):
-    return client.post("/api/v1/advisory/", json={"farmer_phone": phone, "query_text": "hello"})
+def ask(client, engine):
+    return client.post("/api/v1/portal/advisories", json={"query_text": "hello"},
+                       headers=farmer_headers(engine, PHONE))
 
 
-def scan(client):
-    return client.post("/api/v1/detections/scan", data={"farmer_phone": PHONE},
+def scan(client, engine):
+    return client.post("/api/v1/portal/scan", headers=farmer_headers(engine, PHONE),
                        files={"image": ("leaf.jpg", image_bytes(), "image/jpeg")})
 
 
@@ -361,9 +362,9 @@ def test_web_questions_and_scans_share_the_phone_limit(
     client, engine, farmer, portal_on, queue, limits
 ):
     limits(hourly=2)
-    assert ask(client).status_code == 202
-    assert scan(client).status_code == 200
-    for answer in (ask(client), scan(client)):
+    assert ask(client, engine).status_code == 202
+    assert scan(client, engine).status_code == 202
+    for answer in (ask(client, engine), scan(client, engine)):
         assert answer.status_code == 429
         assert int(answer.headers["Retry-After"]) > 0
     assert saved(engine) == 2
@@ -372,17 +373,17 @@ def test_web_questions_and_scans_share_the_phone_limit(
 @pytest.mark.parametrize("caps, code", [({"farmer": 0}, 429), ({"total": 0}, 503)])
 def test_web_daily_caps_save_nothing(client, engine, farmer, portal_on, queue, limits, caps, code):
     limits(**caps)
-    answer = ask(client)
+    answer = ask(client, engine)
     assert answer.status_code == code
     assert int(answer.headers["Retry-After"]) > 0
     assert saved(engine) == 0
 
 
-def test_the_open_web_portal_cannot_use_up_a_whatsapp_limit(
-    client, farmer, portal_on, queue, limits, write, agent, sent, worker_redis
+def test_using_the_portal_does_not_use_up_a_whatsapp_limit(
+    client, engine, farmer, portal_on, queue, limits, write, agent, sent, worker_redis
 ):
     limits(hourly=1, farmer=1)
-    ask(client)
+    ask(client, engine)
     queue.jobs.clear()
     spend(worker_redis, 5, channel="web")
     write("text")
@@ -392,7 +393,7 @@ def test_the_open_web_portal_cannot_use_up_a_whatsapp_limit(
 def test_a_queued_web_question_is_failed_when_the_cap_is_reached(
     client, engine, farmer, portal_on, queue, limits, agent
 ):
-    assert scan(client).status_code == 200
+    assert scan(client, engine).status_code == 202
     limits(total=0)
     queue.work_all()
     assert agent.calls == []

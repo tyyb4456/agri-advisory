@@ -1,209 +1,24 @@
 # app/api/routes/advisory.py
 """
-Advisory endpoints — farmer-facing history and detail views.
-
-Who uses what:
-  GET  /advisory/farmer/{phone}          → farmer portal (no auth, rate-limited)
-  GET  /advisory/farmer/{phone}/{id}     → farmer portal: one advisory, also to wait for
-                                           the answer to a question or a photo scan
-  POST /advisory/                        → farmer portal text-only queries
-  GET  /advisory/                        → dashboard (extension workers only)
-
-The farmer portal endpoints have no login, so they return 404 unless
-FARMER_PORTAL_ENABLED is set.
+All advisories, for extension workers. A farmer's own are in portal.py.
 """
 
-import uuid
-import logging
 from datetime import timedelta
 from typing import Literal, Optional
 
-import redis.asyncio as aioredis
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc, func
 
-from app.core.dependencies import (
-    get_db,
-    get_redis,
-    require_extension_worker,
-    require_farmer_portal,
-)
-from app.core.rate_limit import farmer_read_limit, poll_limit, web_question_limit
-from app.api.queueing import check_web_usage, queue_web_advisory
+from app.core.dependencies import get_db, require_extension_worker
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.core.time import utcnow
-from app.schemas.advisory import AdvisoryHistoryItem, AdvisoryDetail, AdvisoryCreate
-from app.schemas.types import MAX_PAGE, Phone
+from app.schemas.types import MAX_PAGE
 
 router = APIRouter()
-logger = logging.getLogger(__name__)
 
 
-# ── 1. Farmer's advisory history ─────────────────────────────
-@router.get(
-    "/farmer/{farmer_phone}",
-    response_model=list[AdvisoryHistoryItem],
-    dependencies=[Depends(require_farmer_portal)],
-)
-async def get_farmer_advisory_history(
-    farmer_phone: Phone,
-    request: Request,
-    db: AsyncSession = Depends(get_db),
-    _=Depends(farmer_read_limit),
-    limit: int = Query(default=20, ge=1, le=50),
-    offset: int = Query(default=0, ge=0),
-):
-    """
-    Returns a paginated list of a farmer's past advisories.
-    Used by the farmer portal to show advisory history.
-
-    No auth required — farmer_phone is the identifier.
-    Rate-limited to prevent enumeration.
-    Deliberately excludes response_text (can be long) and never loads the photo.
-    """
-    # Confirm farmer exists before returning any data
-    farmer = await db.scalar(
-        select(Farmer).where(
-            Farmer.phone_number == farmer_phone,
-            Farmer.is_active == True,
-        )
-    )
-    if not farmer:
-        raise HTTPException(status_code=404, detail="Farmer not found")
-
-    result = await db.execute(
-        select(
-            AdvisoryRequest.id,
-            AdvisoryRequest.query_text,
-            AdvisoryRequest.status,
-            AdvisoryRequest.channel,
-            AdvisoryRequest.has_image,
-            AdvisoryRequest.created_at,
-        )
-        .where(AdvisoryRequest.farmer_phone == farmer_phone)
-        .order_by(desc(AdvisoryRequest.created_at), desc(AdvisoryRequest.id))
-        .limit(limit)
-        .offset(offset)
-    )
-    rows = result.all()
-
-    return [
-        AdvisoryHistoryItem(
-            id=row.id,
-            query_text=row.query_text,
-            status=row.status,
-            channel=row.channel,
-            has_image=row.has_image,
-            created_at=row.created_at,
-        )
-        for row in rows
-    ]
-
-
-# ── 2. Single advisory detail ─────────────────────────────────
-@router.get(
-    "/farmer/{farmer_phone}/{advisory_id}",
-    response_model=AdvisoryDetail,
-    dependencies=[Depends(require_farmer_portal)],
-)
-async def get_advisory_detail(
-    farmer_phone: Phone,
-    advisory_id: uuid.UUID,
-    request: Request,
-    db: AsyncSession = Depends(get_db),
-    _=Depends(poll_limit),
-):
-    """
-    Full advisory detail including the AI response text. The portal also asks
-    this again and again until status is "completed" or "failed".
-    Scoped to the farmer — can only retrieve their own advisories.
-    """
-
-    # Scope to this farmer — prevents one farmer reading another's advisory
-    result = await db.execute(
-        select(
-            AdvisoryRequest.id,
-            AdvisoryRequest.query_text,
-            AdvisoryRequest.response_text,
-            AdvisoryRequest.status,
-            AdvisoryRequest.channel,
-            AdvisoryRequest.has_image,
-            AdvisoryRequest.created_at,
-            AdvisoryRequest.updated_at,
-        )
-        .where(
-            AdvisoryRequest.id == advisory_id,
-            AdvisoryRequest.farmer_phone == farmer_phone,
-        )
-    )
-    row = result.one_or_none()
-    if not row:
-        raise HTTPException(status_code=404, detail="Advisory not found")
-
-    return AdvisoryDetail(
-        id=row.id,
-        query_text=row.query_text,
-        response_text=row.response_text,
-        status=row.status,
-        channel=row.channel,
-        has_image=row.has_image,
-        created_at=row.created_at,
-        updated_at=row.updated_at,
-    )
-
-
-# ── 3. Submit a text-only advisory (no image) ─────────────────
-@router.post("/", status_code=202, dependencies=[Depends(require_farmer_portal)])
-async def submit_advisory(
-    payload: AdvisoryCreate,
-    request: Request,
-    db: AsyncSession = Depends(get_db),
-    redis: aioredis.Redis = Depends(get_redis),
-    _=Depends(web_question_limit),
-):
-    """
-    Farmer submits a text question from the portal (no photo).
-    Returns immediately with advisory ID — the client then polls
-    /advisory/farmer/{phone}/{id}.
-
-    202 Accepted means "queued, not yet complete."
-    """
-    # Validate farmer exists
-    farmer = await db.scalar(
-        select(Farmer).where(
-            Farmer.phone_number == payload.farmer_phone,
-            Farmer.is_active == True,
-        )
-    )
-    if not farmer:
-        raise HTTPException(status_code=404, detail="Farmer not found")
-
-    await check_web_usage(payload.farmer_phone, redis)
-
-    advisory = AdvisoryRequest(
-        farmer_phone=payload.farmer_phone,
-        query_text=payload.query_text,
-        has_image=False,
-        channel="web",
-        status=AdvisoryStatus.pending,
-    )
-    db.add(advisory)
-    await db.commit()
-
-    await queue_web_advisory(advisory, db)
-
-    logger.info(f"Text advisory queued: {advisory.id}")
-
-    return {
-        "id":      str(advisory.id),
-        "status":  "pending",
-        "message": "Advisory queued. Results available in ~15–20 seconds.",
-    }
-
-
-# ── 4. All advisories — extension workers only ────────────────
 @router.get("/", dependencies=[Depends(require_extension_worker)])
 async def list_all_advisories(
     db: AsyncSession = Depends(get_db),

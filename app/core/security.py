@@ -42,3 +42,44 @@ def decode_access_token(token: str) -> Optional[dict]:
         )
     except jwt.InvalidTokenError:
         return None
+
+
+# ── Farmers ───────────────────────────────────────────────────
+#
+# Their tokens have an audience. PyJWT refuses a token with an audience where none
+# is asked for, and one without where it is, so a farmer's token never opens a
+# staff route, and the other way round.
+
+FARMER_AUDIENCE = "farmer-portal"
+REGISTRATION_AUDIENCE = "farmer-registration"
+REGISTRATION_MINUTES = 30
+
+
+def _portal_token(audience: str, subject: str, minutes: int, **claims) -> str:
+    now = utcnow()
+    claims |= {"aud": audience, "sub": subject, "iat": now, "exp": now + timedelta(minutes=minutes)}
+    return jwt.encode(claims, settings.SECRET_KEY, algorithm=ALGORITHM)
+
+
+def create_farmer_token(farmer) -> str:
+    return _portal_token(
+        FARMER_AUDIENCE, str(farmer.id), settings.FARMER_TOKEN_MINUTES, ver=farmer.token_version
+    )
+
+
+def create_registration_token(phone: str) -> str:
+    """Proves that its holder controls this phone number, and nothing else."""
+    return _portal_token(REGISTRATION_AUDIENCE, phone, REGISTRATION_MINUTES)
+
+
+def decode_portal_token(token: str, audience: str) -> Optional[dict]:
+    try:
+        return jwt.decode(
+            token,
+            settings.SECRET_KEY,
+            algorithms=[ALGORITHM],
+            audience=audience,
+            options={"require": ["exp", "sub", "aud"]},
+        )
+    except jwt.InvalidTokenError:
+        return None

@@ -24,6 +24,7 @@ What it does **not** do:
 - [API Reference](#api-reference)
 - [WhatsApp Webhook Setup](#whatsapp-webhook-setup)
 - [Weekly Reports](#weekly-reports)
+- [Portal for Farmers](#portal-for-farmers)
 - [Approved Doses](#approved-doses)
 - [Cost and Speed](#cost-and-speed)
 - [Tests](#tests)
@@ -76,7 +77,7 @@ One farmer's messages are answered one at a time, in the order they were written
 
 The last 20 exchanges with each phone number are kept in Redis for 7 days.
 
-A web question or photo scan (`POST /advisory/`, `POST /detections/scan`) goes through the same agent. An uploaded photo is kept only until it is answered.
+A question or photo from the [farmer portal](#portal-for-farmers) goes through the same agent. An uploaded photo is kept only until it is answered.
 
 The API still returns `ndvi_score` and `health_status` for older clients. They are always `null` and `unknown`.
 
@@ -113,6 +114,7 @@ agri-advisory/
 │   ├── main.py                    # The FastAPI app, /health and /ready
 │   ├── add_admin.py               # Command: create or reset an admin
 │   ├── manage_user.py             # Command: disable, enable, role, logout
+│   ├── show_login_code.py         # Command: a farmer's login code (development)
 │   ├── api/
 │   │   ├── queueing.py            # Limits and queue for web questions
 │   │   ├── uploads.py             # Reads a file up to a limit
@@ -120,8 +122,9 @@ agri-advisory/
 │   │       ├── auth.py            # Login, logout, create users
 │   │       ├── farmers.py         # Farmers
 │   │       ├── fields.py          # Fields
-│   │       ├── advisory.py        # Questions, history and answers
-│   │       ├── detections.py      # Photo upload, and the diagnoses for staff
+│   │       ├── portal.py          # Farmer login and everything farmers do on the web
+│   │       ├── advisory.py        # All questions, for staff
+│   │       ├── detections.py      # Photo diagnoses, for staff
 │   │       ├── escalations.py     # Cases for extension workers
 │   │       ├── treatments.py      # Approved doses: import, approve, retire
 │   │       ├── dashboard.py       # Lists and numbers for extension workers
@@ -141,6 +144,7 @@ agri-advisory/
 │   │   │   └── metrics.py         # Calls, tokens and time
 │   │   ├── contacts.py            # Privacy notice and commands
 │   │   ├── escalation.py          # Opens those cases
+│   │   ├── login.py               # Login codes for farmers
 │   │   ├── media.py               # Safe download of WhatsApp photos
 │   │   ├── images.py              # Checks that a file is a photo
 │   │   ├── locks.py               # One worker per farmer
@@ -151,6 +155,7 @@ agri-advisory/
 │   │   ├── celery_app.py          # Celery and Beat settings
 │   │   ├── beat.py                # The scheduler and its sign of life
 │   │   ├── advisory_tasks.py      # Answers messages, cleans up
+│   │   ├── login_tasks.py         # Sends login codes
 │   │   └── report_tasks.py        # Weekly reports
 │   ├── models/                    # Database tables
 │   └── schemas/                   # Request and response formats
@@ -333,10 +338,13 @@ WHATSAPP_REPORT_TEMPLATE_LANGUAGE=ur
 POSTGRES_PASSWORD=
 REDIS_PASSWORD=
 
-# ── Portal endpoints (no login: local use only) ───────────────
-# Anyone who knows a phone number can use that farmer's data. Never turn this on
-# where others can reach the API.
+# ── Farmer portal (off) ───────────────────────────────────────
+# It opens only with true AND a login template, see "Portal for Farmers" below.
 FARMER_PORTAL_ENABLED=false
+WHATSAPP_LOGIN_TEMPLATE=
+WHATSAPP_LOGIN_TEMPLATE_LANGUAGE=ur
+FARMER_TOKEN_MINUTES=720          # how long a farmer stays logged in
+LOGIN_CODES_PER_DAY=200           # for everybody together; each code costs money
 
 # ── Approved doses ────────────────────────────────────────────
 # Lets the agent show doses, but only approved rows of the treatments table.
@@ -378,7 +386,7 @@ DEBUG=False
 4. Copy the Phone Number ID → `WHATSAPP_PHONE_NUMBER_ID`
 5. Copy **App settings → Basic → App secret** → `WHATSAPP_APP_SECRET`
 
-> Without WhatsApp credentials no reply can be sent. You can still try the agent on your own machine through the portal endpoints below, with `FARMER_PORTAL_ENABLED=true`.
+> Without WhatsApp credentials no reply can be sent. You can still try the agent on your own machine through the [farmer portal](#portal-for-farmers).
 
 ---
 
@@ -388,7 +396,7 @@ All routes below start with `/api/v1`. `/health` and `/ready` do not, and need n
 
 **Extension Worker** endpoints are open to admins too. Interactive docs (only with `ENVIRONMENT=development`): `http://localhost:8000/docs`
 
-**Portal** endpoints have no login and return 404 unless `FARMER_PORTAL_ENABLED=true`.
+**Portal** and **Farmer** endpoints return 404 until the [farmer portal](#portal-for-farmers) is switched on. **Farmer** endpoints need the token of a logged-in farmer and work only on that farmer's own data. Staff tokens do not open them, and farmer tokens open nothing else.
 
 Phone numbers may be sent in any common form (`+92 300-123 4567`, `03001234567`) and are stored as E.164 (`+923001234567`). Times are returned in UTC with their zone. Bad input gets a 4xx answer, never a 500.
 
@@ -401,12 +409,9 @@ Phone numbers may be sent in any common form (`+92 300-123 4567`, `03001234567`)
 | `GET` | `/auth/users` | Admin | Every account, paginated |
 | `POST` | `/auth/users/{id}/disable` | Admin | Disable a user and end their sessions at once. Not yourself |
 | `POST` | `/auth/users/{id}/enable` | Admin | Let a user log in again |
-| `POST` | `/farmers/` | Portal | Register a farmer |
-| `GET` | `/farmers/check` | Portal | Check if a phone number is registered |
 | `GET` | `/farmers/{phone}` | Extension Worker | Get farmer by phone number |
 | `DELETE` | `/farmers/{phone}` | Admin | Deactivate a farmer and close their fields (history is kept; they may register again) |
 | `GET` | `/farmers/` | Extension Worker | Active farmers, paginated |
-| `POST` | `/fields/` | Portal | Register a field |
 | `GET` | `/fields/{id}` | Extension Worker | One field |
 | `DELETE` | `/fields/{id}` | Extension Worker | Close a field |
 | `GET` | `/fields/farmer/{phone}` | Extension Worker | List fields for a farmer |
@@ -415,11 +420,7 @@ Phone numbers may be sent in any common form (`+92 300-123 4567`, `03001234567`)
 | `GET` | `/dashboard/farmers/{phone}` | Extension Worker | Farmer detail + advisories |
 | `GET` | `/dashboard/field-health` | Extension Worker | Map data for all fields (health is always `unknown`) |
 | `GET` | `/dashboard/advisories/recent` | Extension Worker | Recent advisory feed |
-| `POST` | `/advisory/` | Portal | Submit a text question |
 | `GET` | `/advisory/` | Extension Worker | All advisories, with filters |
-| `GET` | `/advisory/farmer/{phone}` | Portal | A farmer's advisory history |
-| `GET` | `/advisory/farmer/{phone}/{id}` | Portal | One advisory in full. Also for polling: wait until `status` is `completed` or `failed` |
-| `POST` | `/detections/scan` | Portal | Upload a crop photo for analysis |
 | `GET` | `/detections/` | Extension Worker | Diagnoses of photos, by `phone`, `severity`, `confidence`, `has_disease` and `days` |
 | `GET` | `/detections/{id}` | Extension Worker | One diagnosis |
 | `GET` | `/escalations/` | Extension Worker | Open cases, oldest first. Also by `status`, `reason` and `phone` |
@@ -430,23 +431,22 @@ Phone numbers may be sent in any common form (`+92 300-123 4567`, `03001234567`)
 | `POST` | `/treatments/import` | Admin | Import a CSV file. Every row becomes a draft |
 | `POST` | `/treatments/{id}/approve` | Admin | Approve a draft. Body: `{"reviewer": "name of the expert"}` |
 | `POST` | `/treatments/{id}/retire` | Admin | Stop using a row |
+| `POST` | `/portal/login/code` | Portal | Send a login code by WhatsApp. Body: `{"phone_number": "..."}` |
+| `POST` | `/portal/login/verify` | Portal | Check the code. Body: `{"phone_number": "...", "code": "123456"}` |
+| `POST` | `/portal/logout` | Farmer | End every session of this farmer |
+| `POST` | `/portal/me` | Farmer | Register. Needs the `registration_token` from `verify` |
+| `GET` | `/portal/me` | Farmer | The profile |
+| `PATCH` | `/portal/me` | Farmer | Change the profile (not the phone number) |
+| `GET` | `/portal/fields` | Farmer | The farmer's fields |
+| `POST` | `/portal/fields` | Farmer | Add a field |
+| `PATCH` | `/portal/fields/{id}` | Farmer | Change a field |
+| `DELETE` | `/portal/fields/{id}` | Farmer | Close a field |
+| `GET` | `/portal/advisories` | Farmer | Questions from the web and WhatsApp, paginated |
+| `POST` | `/portal/advisories` | Farmer | Ask a question |
+| `GET` | `/portal/advisories/{id}` | Farmer | One question with its answer. Ask again until `status` is `completed` or `failed` |
+| `POST` | `/portal/scan` | Farmer | Upload a crop photo, with or without a question |
 | `POST` | `/webhooks/webhook` | Meta signature | Incoming WhatsApp messages |
 | `GET` | `/webhooks/webhook` | Verify token | Webhook verification |
-
-**Example: submit a disease scan via curl** (needs `FARMER_PORTAL_ENABLED=true`)
-
-```bash
-curl -X POST http://localhost:8000/api/v1/detections/scan \
-  -F "farmer_phone=+923001234567" \
-  -F "image=@/path/to/crop_photo.jpg" \
-  -F "query_text=پتے پیلے ہو رہے ہیں"
-```
-
-**Example: poll for the result**
-
-```bash
-curl http://localhost:8000/api/v1/advisory/farmer/+923001234567/<id>
-```
 
 The webhook only accepts messages signed with the Meta app secret. `tests/fakes.py` shows how a signed message is built.
 
@@ -478,6 +478,31 @@ A farmer gets a report only after sending `REPORT ON` (or رپورٹ شروع). 
   > السلام علیکم {{1}}! آپ کی ہفتہ وار رپورٹ: رجسٹرڈ کھیت: {{2}}، اس ہفتے جواب دیے گئے سوالات: {{3}}۔ فصل کی تصویر یا سوال یہاں بھیجیں۔ رپورٹ بند کرنے کے لیے "رپورٹ بند" لکھیں۔
 
   After Meta's approval, put its name and language in `WHATSAPP_REPORT_TEMPLATE` and `WHATSAPP_REPORT_TEMPLATE_LANGUAGE` and restart. Meta may put it in the marketing category, which costs more.
+
+---
+
+## Portal for Farmers
+
+The API for a website or app where farmers log in with a code from WhatsApp. It is off.
+
+**To switch it on:**
+
+1. In WhatsApp Manager, make a template of the type **Authentication** with a **Copy code** button and an expiry of 5 minutes. Meta writes its text. Some accounts need business verification first.
+2. After Meta's approval, set `WHATSAPP_LOGIN_TEMPLATE` (its name), `WHATSAPP_LOGIN_TEMPLATE_LANGUAGE` and `FARMER_PORTAL_ENABLED=true`, and restart the API and the worker.
+3. Add the website to `CORS_ORIGINS`. Show the privacy notice on the login page: farmers who never wrote on WhatsApp have not seen it.
+
+**How login works:** `login/code` sends 6 digits, and its answer never shows who is registered. A code lasts 5 minutes, works once and allows 5 wrong tries. One phone number gets 3 codes an hour and 6 a day. `login/verify` returns an `access_token`, or a `registration_token` for someone who is not registered yet; that one only opens `POST /portal/me`. Send either as `Authorization: Bearer <token>`.
+
+**To try it on your own machine** without a template, set `ENVIRONMENT=development`, `FARMER_PORTAL_ENABLED=true` and `WHATSAPP_LOGIN_TEMPLATE=test`. This command then shows a code, and does so only in development:
+
+```bash
+uv run python -m app.show_login_code 03001234567
+curl -X POST http://localhost:8000/api/v1/portal/login/verify \
+  -H "Content-Type: application/json" -d '{"phone_number": "03001234567", "code": "123456"}'
+curl -X POST http://localhost:8000/api/v1/portal/scan \
+  -H "Authorization: Bearer <access_token>" -F "image=@/path/to/crop_photo.jpg"
+curl http://localhost:8000/api/v1/portal/advisories/<id> -H "Authorization: Bearer <access_token>"
+```
 
 ---
 

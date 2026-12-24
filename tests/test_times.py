@@ -13,7 +13,7 @@ from app.models.advisory import AdvisoryRequest
 from app.models.farmer import Farmer
 from app.services.whatsapp import extract_messages
 from app.tasks import report_tasks
-from fakes import whatsapp_payload
+from fakes import farmer_headers, whatsapp_payload
 
 ROOT = Path(__file__).resolve().parent.parent
 PHONE = "+923001234567"
@@ -70,7 +70,7 @@ def test_times_in_other_zones_are_stored_as_utc(engine):
 
 
 def test_the_api_returns_times_with_their_zone(client, engine, portal_on):
-    response = client.post("/api/v1/farmers/", json={"phone_number": PHONE, "name": "Ali"})
+    response = client.get("/api/v1/portal/me", headers=farmer_headers(engine, PHONE))
     created = response.json()["created_at"]
     assert created.endswith("Z") or created.endswith("+00:00")
 

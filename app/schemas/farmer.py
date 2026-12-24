@@ -6,17 +6,6 @@ from typing import Optional
 
 from pydantic import BaseModel
 
-from app.schemas.types import CropProfile, Language, Name, Phone
-
-
-class FarmerCreate(BaseModel):
-    phone_number: Phone
-    name: Name
-    village: Optional[Name] = None
-    district: Optional[Name] = None
-    preferred_language: Language = "ur"
-    crop_profile: Optional[CropProfile] = None
-
 
 class FarmerResponse(BaseModel):
     id: uuid.UUID

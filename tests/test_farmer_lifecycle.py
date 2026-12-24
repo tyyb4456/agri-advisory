@@ -6,11 +6,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.security import create_registration_token
 from app.models.advisory import AdvisoryRequest, AdvisoryStatus
 from app.models.farmer import Farmer
 from app.models.field import Field
 from app.models.user import UserRole
-from fakes import SqlLog, login_headers
+from fakes import SqlLog, farmer_headers, login_headers
 
 PHONE = "+923001234567"
 
@@ -89,14 +90,11 @@ def test_a_deleted_farmer_disappears_from_the_lists(client, farmer, admin):
 
 # ── Registering again ─────────────────────────────────────────
 
-def check(client, phone=PHONE):
-    return client.get("/api/v1/farmers/check", params={"phone": phone}).json()["exists"]
-
-
 def register(client, name="Ali Raza"):
     return client.post(
-        "/api/v1/farmers/",
-        json={"phone_number": PHONE, "name": name, "district": "Kasur"},
+        "/api/v1/portal/me",
+        json={"name": name, "district": "Kasur"},
+        headers={"Authorization": f"Bearer {create_registration_token(PHONE)}"},
     )
 
 
@@ -104,52 +102,38 @@ def test_a_deleted_farmer_can_register_again_as_the_same_farmer(
     client, engine, farmer, admin, portal_on
 ):
     old_id = load(engine)[0].id
+    old_session = farmer_headers(engine, PHONE)
+    assert register(client).status_code == 409
     delete(client, admin)
 
-    assert check(client) is False
     response = register(client)
     assert response.status_code == 201
-    assert response.json()["name"] == "Ali Raza"
-    assert response.json()["is_active"] is True
+    assert response.json()["farmer"]["is_active"] is True
 
     farmer_row, fields, advisories = load(engine)
     assert farmer_row.id == old_id
     assert (farmer_row.name, farmer_row.district) == ("Ali Raza", "Kasur")
     assert fields == [False]          # old fields stay closed
     assert len(advisories) == 1
-    assert check(client) is True
 
-
-@pytest.mark.parametrize("state", ["none", "active", "deleted"])
-def test_check_and_registration_always_agree(client, engine, admin, portal_on, state):
-    if state != "none":
-        with Session(engine) as db:
-            db.add(Farmer(phone_number=PHONE, name="Ali", is_active=state == "active"))
-            db.commit()
-
-    exists = check(client)
-    refused = register(client).status_code == 409
-    assert exists == refused
+    # Deactivating ended the old session for good.
+    assert client.get("/api/v1/portal/me", headers=old_session).status_code == 401
+    new = {"Authorization": f"Bearer {response.json()['access_token']}"}
+    assert client.get("/api/v1/portal/me", headers=new).json()["name"] == "Ali Raza"
 
 
 def test_registering_twice_at_once_is_409_not_500(client, engine, portal_on, monkeypatch):
     """The second insert loses the race on the unique phone."""
-    from app.api.routes import farmers as route
+    from app.api.routes import portal as route
 
-    real_find = route._find_farmer
-    calls = []
+    async def find_nothing(db, phone):
+        # Another request registers the same phone between our check and insert.
+        with Session(engine) as other:
+            other.add(Farmer(phone_number=phone, name="Other"))
+            other.commit()
+        return None
 
-    async def find_nothing_first(db, phone):
-        calls.append(phone)
-        if len(calls) == 1:
-            # Another request registers the same phone between our check and insert.
-            with Session(engine) as other:
-                other.add(Farmer(phone_number=phone, name="Other"))
-                other.commit()
-            return None
-        return await real_find(db, phone)
-
-    monkeypatch.setattr(route, "_find_farmer", find_nothing_first)
+    monkeypatch.setattr(route, "_find_farmer", find_nothing)
     assert register(client).status_code == 409
 
 

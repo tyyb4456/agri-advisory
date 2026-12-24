@@ -71,9 +71,13 @@ class Settings(BaseSettings):
     # only farmers who wrote in the last 24 hours get a report, as a normal text.
     WHATSAPP_REPORT_TEMPLATE: str = ""
     WHATSAPP_REPORT_TEMPLATE_LANGUAGE: str = "ur"
-    # The farmer portal endpoints have no login: anyone who knows a phone number
-    # can use them. Keep this off wherever the API can be reached by others.
+    # The farmer portal. It opens only if this is on and there is a template for
+    # the login codes (a Meta template of the type "authentication").
     FARMER_PORTAL_ENABLED: bool = False
+    WHATSAPP_LOGIN_TEMPLATE: str = ""
+    WHATSAPP_LOGIN_TEMPLATE_LANGUAGE: str = "ur"
+    # How long a farmer stays logged in.
+    FARMER_TOKEN_MINUTES: int = Field(default=720, ge=1)
 
     # The agent may show doses from the treatments table, but only approved rows.
     # Off: the farmer is always sent to the label or an extension worker.
@@ -97,6 +101,8 @@ class Settings(BaseSettings):
     SENTRY_DSN: str = ""
 
     # ── Limits ────────────────────────────────────────────────
+    # Login codes for everybody together. Each one costs money. 0 stops them.
+    LOGIN_CODES_PER_DAY: int = Field(default=200, ge=0)
     PHONE_MESSAGES_PER_HOUR: int = Field(default=20, ge=0)
     # Days are calendar days in Pakistan. 0 stops Gemini completely.
     GEMINI_DAILY_CALLS_PER_FARMER: int = Field(default=100, ge=0)
@@ -121,7 +127,7 @@ class Settings(BaseSettings):
             raise ValueError("must be the name of a Gemini model, for example gemini-4-hydrogen")
         return value
 
-    @field_validator("WHATSAPP_REPORT_TEMPLATE")
+    @field_validator("WHATSAPP_REPORT_TEMPLATE", "WHATSAPP_LOGIN_TEMPLATE")
     @classmethod
     def _check_template(cls, value: str) -> str:
         value = value.strip()
@@ -129,7 +135,7 @@ class Settings(BaseSettings):
             raise ValueError("must be the name of a Meta template: a-z, 0-9 and _")
         return value
 
-    @field_validator("WHATSAPP_REPORT_TEMPLATE_LANGUAGE")
+    @field_validator("WHATSAPP_REPORT_TEMPLATE_LANGUAGE", "WHATSAPP_LOGIN_TEMPLATE_LANGUAGE")
     @classmethod
     def _check_template_language(cls, value: str) -> str:
         value = value.strip()
@@ -189,6 +195,11 @@ class Settings(BaseSettings):
         if not self.CELERY_RESULT_BACKEND:
             self.CELERY_RESULT_BACKEND = _redis_database(self.REDIS_URL, 2)
         return self
+
+    @property
+    def farmer_portal_is_open(self) -> bool:
+        """Never without a way to log in."""
+        return self.FARMER_PORTAL_ENABLED and bool(self.WHATSAPP_LOGIN_TEMPLATE)
 
     @property
     def is_development(self) -> bool:

@@ -26,6 +26,10 @@ os.environ.update(
     WHATSAPP_VERIFY_TOKEN="test-verify",
     WHATSAPP_APP_SECRET="test-app-secret",
     FARMER_PORTAL_ENABLED="false",
+    WHATSAPP_LOGIN_TEMPLATE="",
+    WHATSAPP_LOGIN_TEMPLATE_LANGUAGE="ur",
+    FARMER_TOKEN_MINUTES="720",
+    LOGIN_CODES_PER_DAY="200",
     WHATSAPP_REPORT_TEMPLATE="",
     WHATSAPP_REPORT_TEMPLATE_LANGUAGE="ur",
     APPROVED_DOSES_ENABLED="false",
@@ -127,6 +131,7 @@ def portal_on(monkeypatch):
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "FARMER_PORTAL_ENABLED", True)
+    monkeypatch.setattr(settings, "WHATSAPP_LOGIN_TEMPLATE", "login_code")
 
 
 @pytest.fixture

@@ -83,6 +83,33 @@ done
 dc exec -T celery-worker python -c "from app.services.agent import runner"
 ok "the agent and its weather cache load without root"
 
+# The unit tests only have a fake of this Redis script.
+dc exec -T api python - <<'PY'
+import asyncio
+import redis
+from app.core.config import settings
+from app.core.dependencies import get_redis_pool
+from app.services import login
+
+phone = "+923001234567"
+worker = redis.Redis.from_url(settings.REDIS_URL, decode_responses=True)
+
+async def check():
+    api = get_redis_pool()
+    code = login.new_code(worker, phone)
+    answers = await asyncio.gather(*(login.use_code(api, phone, code) for _ in range(10)))
+    assert sum(answers) == 1, "a code must work exactly once"
+    code = login.new_code(worker, phone)
+    for _ in range(login.MAX_TRIES):
+        assert not await login.use_code(api, phone, "x")
+        left = worker.ttl(login.code_key(phone))
+        assert left == -2 or 0 < left <= login.CODE_SECONDS, "a code must expire"
+    assert not await login.use_code(api, phone, code), "too many tries must end a code"
+
+asyncio.run(check())
+PY
+ok "a login code works once and ends after too many tries"
+
 curl -s "$url/api/v1/farmers/+923001234567" >/dev/null
 curl -s "$url/api/v1/webhooks/webhook?hub.verify_token=verify-$password" >/dev/null
 sleep 1

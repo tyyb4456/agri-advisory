@@ -4,26 +4,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, model_validator
-
-from app.schemas.types import AreaHa, Crop, Latitude, Longitude, Name, Phone, ShortText
-
-
-class FieldCreate(BaseModel):
-    farmer_phone: Phone
-    name: Name
-    crop_type: Crop
-    area_ha: Optional[AreaHa] = None
-    latitude: Optional[Latitude] = None
-    longitude: Optional[Longitude] = None
-    soil_type: Optional[ShortText] = None
-    irrigation_method: Optional[ShortText] = None
-
-    @model_validator(mode="after")
-    def location_needs_both_values(self):
-        if (self.latitude is None) != (self.longitude is None):
-            raise ValueError("Give both latitude and longitude, or neither")
-        return self
+from pydantic import BaseModel
 
 
 class FieldResponse(BaseModel):

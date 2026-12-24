@@ -395,10 +395,10 @@ def test_a_new_name_loses_line_breaks_and_hidden_characters(write, engine, gemin
 
 
 def test_urdu_names_keep_their_joining_characters():
-    from app.schemas.farmer import FarmerCreate
+    from app.schemas.portal import Registration
 
     name = "علی\u200cرضا"
-    assert FarmerCreate(phone_number=PHONE, name=name).name == name
+    assert Registration(name=name).name == name
 
 
 # ── Tools ─────────────────────────────────────────────────────

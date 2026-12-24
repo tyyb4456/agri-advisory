@@ -4,12 +4,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings, settings
 from app.core.security import create_access_token, hash_password, verify_password
 from app.models.advisory import AdvisoryRequest
-from app.models.farmer import Farmer
 from app.models.user import User, UserRole
 from app.tasks import advisory_tasks
-from fakes import FakeQueue
+from fakes import FakeQueue, farmer_headers, login_headers
 
 PHONE = "+923001234567"
 UNKNOWN_ID = "00000000-0000-0000-0000-000000000000"
@@ -23,16 +23,27 @@ PUBLIC = {
     ("GET", "/api/v1/webhooks/webhook"),
     ("POST", "/api/v1/webhooks/webhook"),
 }
-# No login, so they are closed unless FARMER_PORTAL_ENABLED is set.
-PORTAL = {
-    ("POST", "/api/v1/farmers/"),
-    ("GET", "/api/v1/farmers/check"),
-    ("POST", "/api/v1/fields/"),
-    ("POST", "/api/v1/advisory/"),
-    ("GET", "/api/v1/advisory/farmer/{farmer_phone}"),
-    ("GET", "/api/v1/advisory/farmer/{farmer_phone}/{advisory_id}"),
-    ("POST", "/api/v1/detections/scan"),
+# The farmer portal is closed until login is switched on. Then these two are open,
+PORTAL_LOGIN = {
+    ("POST", "/api/v1/portal/login/code"),
+    ("POST", "/api/v1/portal/login/verify"),
 }
+# and these need a farmer's token.
+FARMER = {
+    ("POST", "/api/v1/portal/logout"),
+    ("GET", "/api/v1/portal/me"),
+    ("POST", "/api/v1/portal/me"),
+    ("PATCH", "/api/v1/portal/me"),
+    ("GET", "/api/v1/portal/fields"),
+    ("POST", "/api/v1/portal/fields"),
+    ("PATCH", "/api/v1/portal/fields/{field_id}"),
+    ("DELETE", "/api/v1/portal/fields/{field_id}"),
+    ("GET", "/api/v1/portal/advisories"),
+    ("POST", "/api/v1/portal/advisories"),
+    ("GET", "/api/v1/portal/advisories/{advisory_id}"),
+    ("POST", "/api/v1/portal/scan"),
+}
+PORTAL = PORTAL_LOGIN | FARMER
 
 
 def all_routes():
@@ -45,12 +56,12 @@ def all_routes():
     }
 
 
-def call(client, method, path):
+def call(client, method, path, headers=None):
     for name in ("advisory_id", "field_id", "user_id", "treatment_id", "case_id", "detection_id"):
         path = path.replace("{%s}" % name, UNKNOWN_ID)
     for name in ("farmer_phone", "phone_number", "farmer_id"):
         path = path.replace("{%s}" % name, PHONE)
-    return client.request(method, path)
+    return client.request(method, path, headers=headers)
 
 
 @pytest.fixture
@@ -98,59 +109,72 @@ def test_anonymous_callers_reach_only_the_public_routes(client):
     assert {route: code for route, code in answers.items() if code != 401} == {}
 
 
+@pytest.mark.parametrize("enabled, template", [(False, ""), (True, ""), (False, "login_code")])
 @pytest.mark.parametrize("method, path", sorted(PORTAL))
-def test_portal_routes_are_closed_by_default(client, engine, method, path):
-    with Session(engine) as db:
-        db.add(Farmer(phone_number=PHONE, name="Test Farmer"))
-        db.commit()
-
-    response = call(client, method, path)
+def test_portal_routes_are_closed_without_the_switch_or_a_login(
+    client, engine, monkeypatch, method, path, enabled, template
+):
+    monkeypatch.setattr(settings, "FARMER_PORTAL_ENABLED", enabled)
+    monkeypatch.setattr(settings, "WHATSAPP_LOGIN_TEMPLATE", template)
+    # Not even with a good token.
+    response = call(client, method, path, farmer_headers(engine))
     # The same answer as a path that does not exist.
     assert (response.status_code, response.json()) == (404, {"detail": "Not Found"})
 
 
 def test_portal_setting_is_off_unless_someone_turns_it_on():
-    from app.core.config import Settings
-
     assert Settings.model_fields["FARMER_PORTAL_ENABLED"].default is False
+    assert Settings.model_fields["WHATSAPP_LOGIN_TEMPLATE"].default == ""
 
 
-def test_an_id_alone_does_not_open_an_answer(client, engine, portal_on):
-    """m3: the two status routes needed only the id. The one that is left needs the phone too."""
-    with Session(engine) as db:
-        db.add_all([Farmer(phone_number=PHONE, name="Ali"),
-                    Farmer(phone_number="+923331112222", name="Sara")])
-        db.flush()
-        question = AdvisoryRequest(farmer_phone=PHONE, response_text="private", channel="web")
-        db.add(question)
-        db.commit()
-        number = question.id
-    for path in (f"advisory/status/{number}", f"detections/scan/{number}",
-                 f"advisory/farmer/+923331112222/{number}"):
-        assert client.get(f"/api/v1/{path}").status_code in (404, 405), path
-    answer = client.get(f"/api/v1/advisory/farmer/{PHONE}/{number}").json()
-    assert {"id", "status", "response_text", "updated_at", "channel", "created_at",
-            "has_image"} <= set(answer)
+def test_an_open_portal_asks_for_a_farmers_login(client, engine, portal_on):
+    staff = login_headers(engine, UserRole.admin)
+    for route in sorted(FARMER):
+        for headers in (None, staff, {"Authorization": "Bearer nonsense"}):
+            assert call(client, *route, headers).status_code == 401, route
+    for route in PORTAL_LOGIN:
+        assert call(client, *route).status_code == 422, route
+
+
+def test_a_farmers_token_opens_no_staff_route(client, engine, portal_on):
+    headers = farmer_headers(engine)
+    for route in all_routes() - PUBLIC - PORTAL:
+        assert call(client, *route, headers).status_code == 401, route
+
+
+OLD_PORTAL = [
+    ("POST", "farmers/"), ("GET", f"farmers/check?phone={PHONE}"), ("POST", "fields/"),
+    ("POST", "advisory/"), ("GET", f"advisory/farmer/{PHONE}"),
+    ("GET", f"advisory/farmer/{PHONE}/{UNKNOWN_ID}"), ("POST", "detections/scan"),
+    ("GET", f"advisory/status/{UNKNOWN_ID}"), ("GET", f"detections/scan/{UNKNOWN_ID}"),
+]
+
+
+@pytest.mark.parametrize("method, path", OLD_PORTAL)
+def test_a_phone_number_alone_opens_nothing(client, engine, portal_on, method, path):
+    """C3: the old portal endpoints are gone, also when the portal is open."""
+    farmer_headers(engine)
+    body = {"farmer_phone": PHONE, "phone_number": PHONE, "name": "x", "query_text": "x",
+            "crop_type": "rice"}
+    response = client.request(method, f"/api/v1/{path}", json=body)
+    assert response.status_code in (401, 404, 405)
 
 
 # ── Web questions ─────────────────────────────────────────────
 
-def test_web_question_cannot_choose_the_whatsapp_channel(
+def test_web_question_cannot_choose_the_whatsapp_channel_or_another_farmer(
     client, engine, portal_on, monkeypatch
 ):
     FakeQueue().replace(monkeypatch, advisory_tasks.process_advisory_request)
-    with Session(engine) as db:
-        db.add(Farmer(phone_number=PHONE, name="Test Farmer"))
-        db.commit()
-
+    farmer_headers(engine, "+923331112222")
     response = client.post(
-        "/api/v1/advisory/",
-        json={"farmer_phone": PHONE, "query_text": "hello", "channel": "whatsapp"},
+        "/api/v1/portal/advisories", headers=farmer_headers(engine),
+        json={"farmer_phone": "+923331112222", "query_text": "hello", "channel": "whatsapp"},
     )
-
     assert response.status_code == 202
     with Session(engine) as db:
-        assert db.execute(select(AdvisoryRequest.channel)).scalars().all() == ["web"]
+        row = db.scalars(select(AdvisoryRequest)).one()
+    assert (row.channel, row.farmer_phone) == ("web", PHONE)
 
 
 # ── Registration ──────────────────────────────────────────────

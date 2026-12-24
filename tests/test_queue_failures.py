@@ -18,7 +18,7 @@ from app.models.farmer import Farmer
 from app.models.whatsapp_message import MessageStatus, WhatsAppMessage
 from app.services.agent import runner
 from app.tasks import advisory_tasks
-from fakes import FakeQueue, image_bytes, post_signed, whatsapp_payload
+from fakes import FakeQueue, farmer_headers, image_bytes, post_signed, whatsapp_payload
 
 PHONE = "+923001234567"
 PHOTO = "cGhvdG8="
@@ -276,26 +276,26 @@ def test_retry_still_runs_when_row_could_not_be_reset(
 
 # ── Web routes ────────────────────────────────────────────────
 
-def ask(client):
+def ask(client, headers):
     return client.post(
-        "/api/v1/advisory/", json={"farmer_phone": PHONE, "query_text": "question"}
+        "/api/v1/portal/advisories", json={"query_text": "question"}, headers=headers
     )
 
 
-def scan(client):
+def scan(client, headers):
     return client.post(
-        "/api/v1/detections/scan",
-        data={"farmer_phone": PHONE},
+        "/api/v1/portal/scan",
+        headers=headers,
         files={"image": ("leaf.jpg", image_bytes("JPEG"), "image/jpeg")},
     )
 
 
 @pytest.mark.parametrize("submit", [ask, scan])
 def test_web_queue_failure_returns_503_and_fails_the_row(
-    client, queue, farmer, rows, submit, portal_on
+    client, engine, queue, farmer, rows, submit, portal_on
 ):
     queue.broken = True
-    response = submit(client)
+    response = submit(client, farmer_headers(engine))
 
     assert response.status_code == 503
     assert "try again" in response.json()["detail"]
@@ -304,9 +304,9 @@ def test_web_queue_failure_returns_503_and_fails_the_row(
 
 
 @pytest.mark.parametrize("submit", [ask, scan])
-def test_web_request_is_queued(client, queue, farmer, rows, submit, portal_on):
-    response = submit(client)
-    assert response.status_code in (200, 202)
+def test_web_request_is_queued(client, engine, queue, farmer, rows, submit, portal_on):
+    response = submit(client, farmer_headers(engine))
+    assert response.status_code == 202
     assert len(queue.jobs) == 1
     assert rows()[0].status == AdvisoryStatus.pending
 

@@ -2,9 +2,10 @@
 """
 Request limits, counted in Redis in fixed windows.
 
-    @router.post("/register", dependencies=[Depends(farmer_registration_limit)])
+    @router.post("/login", dependencies=[Depends(login_limit)])
 
-Each limit has a name and one counter per caller, however many routes use it and
+Each limit has a name and one counter per caller (an address, or the logged-in
+farmer in the portal), however many routes use it and
 whatever is in the URL. Limits per phone number and for Gemini are in
 app/services/usage.py.
 """
@@ -19,7 +20,9 @@ from redis.exceptions import RedisError
 
 from app.core.config import settings
 from app.core.counters import hit_async
-from app.core.dependencies import get_redis
+from app.core.dependencies import get_current_farmer, get_redis
+from app.core.time import utcnow
+from app.services import usage
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +30,11 @@ logger = logging.getLogger(__name__)
 # one address alone cannot lock somebody out.
 ACCOUNT_LOGIN_FAILURES = 20
 ACCOUNT_LOGIN_SECONDS = 900
+
+# Login codes to one phone number, from any address. With 5 tries per code this
+# also limits guessing: at most 30 of a million codes a day.
+CODES_PER_HOUR = 3
+CODES_PER_DAY = 6
 
 
 # ── Who is calling ────────────────────────────────────────────
@@ -120,21 +128,59 @@ class RateLimit:
         await count_or_refuse(redis, key, self.times, self.seconds)
 
 
+class FarmerLimit(RateLimit):
+    """The same per logged-in farmer: many of them share the address of their network."""
+
+    async def __call__(
+        self,
+        farmer=Depends(get_current_farmer),
+        redis: aioredis.Redis = Depends(get_redis),
+    ):
+        key = f"ratelimit:{self.name}:{farmer.id}"
+        await count_or_refuse(redis, key, self.times, self.seconds)
+
+
 # ── The limits ────────────────────────────────────────────────
 
 login_limit = RateLimit("login", times=10, seconds=900)
 
-farmer_registration_limit = RateLimit("register-farmer", times=5, seconds=3600)
-farmer_check_limit = RateLimit("check-farmer", times=20, seconds=3600)
-add_field_limit = RateLimit("add-field", times=10, seconds=3600)
+# Many phones can share one address on a mobile network, so these are not very low.
+login_code_limit = RateLimit("login-code", times=20, seconds=3600)
+login_verify_limit = RateLimit("login-verify", times=60, seconds=3600)
 
-# All history and detail reads together, so trying many phone numbers is slow.
-farmer_read_limit = RateLimit("farmer-read", times=30, seconds=60)
+add_field_limit = FarmerLimit("add-field", times=10, seconds=3600)
+farmer_read_limit = FarmerLimit("farmer-read", times=30, seconds=60)
 # Waiting for an answer: one request a second.
-poll_limit = RateLimit("poll", times=60, seconds=60)
+poll_limit = FarmerLimit("poll", times=60, seconds=60)
 
-web_question_limit = RateLimit("web-question", times=5, seconds=60)
-disease_scan_limit = RateLimit("disease-scan", times=20, seconds=3600)
+web_question_limit = FarmerLimit("web-question", times=5, seconds=60)
+disease_scan_limit = FarmerLimit("disease-scan", times=20, seconds=3600)
+
+
+# ── Login codes for farmers ───────────────────────────────────
+
+async def count_login_code(redis: aioredis.Redis, phone: str):
+    """
+    Count a code before it is sent: per phone, and for everybody together. The
+    same for every number, so a refusal does not show who is registered.
+    """
+    await count_or_refuse(redis, f"ratelimit:login-phone:hour:{phone}", CODES_PER_HOUR, 3600)
+    await count_or_refuse(redis, f"ratelimit:login-phone:day:{phone}", CODES_PER_DAY, 86400)
+
+    now = utcnow()
+    key = f"ratelimit:login-codes:all:{usage.pakistan_day(now)}"
+    try:
+        total, _ = await hit_async(redis, key, usage.DAILY_COUNTER_TTL)
+    except (RedisError, OSError) as exc:
+        raise unavailable(exc) from exc
+    if total > settings.LOGIN_CODES_PER_DAY:
+        if total == settings.LOGIN_CODES_PER_DAY + 1:
+            logger.error("The daily number of login codes is used up (LOGIN_CODES_PER_DAY)")
+        raise HTTPException(
+            status_code=503,
+            detail="No more logins are possible today. Please try again tomorrow.",
+            headers={"Retry-After": str(usage.seconds_left_today(now))},
+        )
 
 
 # ── Logins per account ────────────────────────────────────────

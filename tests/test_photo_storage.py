@@ -11,7 +11,7 @@ from app.models.farmer import Farmer
 from app.models.user import UserRole
 from app.services.agent import runner
 from app.tasks import advisory_tasks, report_tasks
-from fakes import FakeQueue, SqlLog, image_bytes, login_headers
+from fakes import FakeQueue, SqlLog, farmer_headers, image_bytes, login_headers
 
 PHONE = "+923001234567"
 
@@ -48,13 +48,13 @@ def agent(monkeypatch):
     return fake
 
 
-def scan(client):
+def scan(client, engine):
     response = client.post(
-        "/api/v1/detections/scan",
-        data={"farmer_phone": PHONE},
+        "/api/v1/portal/scan",
+        headers=farmer_headers(engine),
         files={"image": ("leaf.jpg", image_bytes("JPEG"), "image/jpeg")},
     )
-    assert response.status_code == 200
+    assert response.status_code == 202
     return response.json()["id"]
 
 
@@ -68,7 +68,7 @@ def row(engine, advisory_id):
 def test_a_web_scan_still_has_an_image_after_the_photo_is_erased(
     client, engine, farmer, queue, agent, portal_on
 ):
-    advisory_id = scan(client)
+    advisory_id = scan(client, engine)
     queue.work()
 
     stored = row(engine, advisory_id)
@@ -76,15 +76,17 @@ def test_a_web_scan_still_has_an_image_after_the_photo_is_erased(
     assert stored.image_b64 is None
     assert stored.has_image is True
 
-    history = client.get(f"/api/v1/advisory/farmer/{PHONE}").json()
+    me = farmer_headers(engine)
+    history = client.get("/api/v1/portal/advisories", headers=me).json()
     assert [item["has_image"] for item in history] == [True]
-    detail = client.get(f"/api/v1/advisory/farmer/{PHONE}/{advisory_id}").json()
+    detail = client.get(f"/api/v1/portal/advisories/{advisory_id}", headers=me).json()
     assert detail["has_image"] is True
 
 
 def test_a_text_question_has_no_image(client, engine, farmer, queue, portal_on):
     response = client.post(
-        "/api/v1/advisory/", json={"farmer_phone": PHONE, "query_text": "When to sow?"}
+        "/api/v1/portal/advisories", json={"query_text": "When to sow?"},
+        headers=farmer_headers(engine),
     )
     assert row(engine, response.json()["id"]).has_image is False
 
@@ -106,13 +108,13 @@ def test_a_whatsapp_photo_advisory_has_an_image(engine, farmer):
 # ── No photo in list queries ──────────────────────────────────
 
 def test_lists_and_status_checks_never_load_the_photo(client, engine, farmer, queue, portal_on):
-    advisory_id = scan(client)
+    advisory_id = scan(client, engine)
     staff = login_headers(engine, UserRole.admin)
 
     with SqlLog() as log:
         for path, headers in [
-            (f"/api/v1/advisory/farmer/{PHONE}", None),
-            (f"/api/v1/advisory/farmer/{PHONE}/{advisory_id}", None),
+            ("/api/v1/portal/advisories", farmer_headers(engine)),
+            (f"/api/v1/portal/advisories/{advisory_id}", farmer_headers(engine)),
             ("/api/v1/advisory/", staff),
             ("/api/v1/dashboard/advisories/recent", staff),
             (f"/api/v1/dashboard/farmers/{PHONE}", staff),
@@ -133,7 +135,7 @@ def test_no_database_connection_is_held_while_the_agent_runs(
     event.listen(engine, "checkout", lambda *a: held.__setitem__("now", held["now"] + 1))
     event.listen(engine, "checkin", lambda *a: held.__setitem__("now", held["now"] - 1))
 
-    advisory_id = scan(client)
+    advisory_id = scan(client, engine)
     agent.during = lambda: held.__setitem__("during_agent", held["now"])
     queue.work()
 
@@ -145,7 +147,7 @@ def test_no_database_connection_is_held_while_the_agent_runs(
 def test_an_answer_does_not_overwrite_a_row_the_cleanup_job_failed(
     client, engine, farmer, queue, agent, portal_on
 ):
-    advisory_id = scan(client)
+    advisory_id = scan(client, engine)
 
     def cleanup_fails_it():
         with Session(engine) as db:

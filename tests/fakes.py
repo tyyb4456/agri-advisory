@@ -64,11 +64,25 @@ class FakeAsyncRedis:
         self.values[key] = str(int(self.values.get(key, 0)) + 1)
         return int(self.values[key])
 
-    async def eval(self, script, numkeys, key, seconds):
-        """Only the counter script is supported."""
+    async def eval(self, script, numkeys, key, *arguments):
+        """The counter script, and the one that checks login codes."""
         from app.core import counters
+        from app.services import login
 
-        assert script == counters.COUNT_SCRIPT and numkeys == 1
+        assert numkeys == 1
+        if script == login.CHECK_SCRIPT:
+            digest, most = arguments
+            tries, _, saved = self.values.get(key, "").partition(":")
+            if not saved:
+                return 0
+            if saved == digest or int(tries) + 1 >= most:
+                await self.delete(key)
+            else:
+                self.values[key] = f"{int(tries) + 1}:{saved}"
+            return int(saved == digest)
+
+        assert script == counters.COUNT_SCRIPT
+        [seconds] = arguments
         count = await self.incr(key)
         if self.ttls.get(key) is None:
             self.ttls[key] = int(seconds)
@@ -322,3 +336,20 @@ def wants_reports(db, phone, wrote_hours_ago=1):
             message_id=f"wamid.old{phone}", phone=phone, kind="text", text="hi",
             sent_at=utcnow() - timedelta(hours=wrote_hours_ago), status=MessageStatus.answered,
         ))
+
+
+def farmer_headers(engine, phone="+923001234567", name="Ali") -> dict:
+    """The headers of this farmer in the portal. Adds the farmer if needed."""
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from app.core.security import create_farmer_token
+    from app.models.farmer import Farmer
+
+    with Session(engine) as db:
+        farmer = db.scalar(select(Farmer).where(Farmer.phone_number == phone))
+        if farmer is None:
+            farmer = Farmer(phone_number=phone, name=name)
+            db.add(farmer)
+            db.commit()
+        return {"Authorization": f"Bearer {create_farmer_token(farmer)}"}
