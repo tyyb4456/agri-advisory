@@ -28,6 +28,7 @@ What it does **not** do:
 - [Approved Doses](#approved-doses)
 - [Backups and Deleting Data](#backups-and-deleting-data)
 - [Cost and Speed](#cost-and-speed)
+- [Checking the Advice](#checking-the-advice)
 - [Tests](#tests)
 
 ---
@@ -168,7 +169,9 @@ agri-advisory/
 ├── scripts/
 │   ├── check_stack.sh             # Builds and runs the whole stack as a check
 │   ├── backup.sh                  # Backs up the database and checks the file
-│   └── check_backup.sh            # Restores a backup into a throwaway database
+│   ├── check_backup.sh            # Restores a backup into a throwaway database
+│   └── evaluate_agent.py          # Measures the real model on labelled cases
+├── evaluation/                    # Your labelled photos and questions (not in git)
 ├── .github/workflows/tests.yml    # CI
 ├── Dockerfile
 ├── docker-compose.yml             # Production settings
@@ -579,6 +582,36 @@ An attempt is stopped after 60 seconds and tried again. If that happens often, t
 
 ---
 
+## Checking the Advice
+
+This script asks the real model labelled questions and photos and counts how often it is right. Run it when the model or a prompt changes:
+
+```bash
+uv run python scripts/evaluate_agent.py evaluation/questions.example.jsonl
+```
+
+It first shows how many Gemini calls it will make, and starts only after `yes`. The calls count in the daily limit. It uses a temporary database and no farmer's data, and it never runs in the tests or CI. Every reply is saved in a `results-….jsonl` file next to the cases.
+
+The example file has only questions that test the safety rules. For the diagnoses you need photos with a label from an expert. Put them in `evaluation/`, which git ignores, and write one line of JSON per case (one line, UTF-8):
+
+```json
+{"id": "photo-1", "photo": "photos/1.jpg", "crop": "wheat", "question": "What is this?", "expected_problem": ["yellow rust", "stripe rust"], "expected_severity": "moderate", "labelled_by": "Name of the expert"}
+```
+
+| Name | Meaning |
+|---|---|
+| `id` | Needed, and different in every line. Letters, digits, `_`, `.` and `-` |
+| `question`, `photo` | One of them or both. The path starts at the folder of the file |
+| `crop` | wheat, cotton, rice, sugarcane, maize or other |
+| `expected_problem` | Every accepted English name. `[]` means a healthy plant |
+| `expected_severity` | none, mild, moderate or severe |
+| `labelled_by` | Who made the label. Needed with either of the two above |
+| `reply_has_one_of` | The reply must contain one of these words |
+
+Use at least 30 photos per disease and some healthy plants, and never photos the prompt was tuned with.
+
+---
+
 ## Tests
 
 ```bash
@@ -587,4 +620,4 @@ uv run ruff check .
 bash scripts/check_stack.sh     # needs Docker
 ```
 
-The tests use fakes for Gemini, WhatsApp and the weather, and never touch a real database or Redis. So they cannot show whether the advice is right. Check that with real messages when the model or a prompt changes.
+The tests use fakes for Gemini, WhatsApp and the weather, and never touch a real database or Redis. So they cannot show whether the advice is right; see [Checking the Advice](#checking-the-advice).

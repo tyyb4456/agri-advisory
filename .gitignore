@@ -7,3 +7,5 @@ celerybeat-data/
 create_admin.py
 
 .venv
+evaluation/*
+!evaluation/*.example.jsonl
