@@ -99,6 +99,16 @@ def test_beat_writes_its_schedule_on_the_volume():
     assert folder in read("Dockerfile")      # made there, owned by the app's user
 
 
+def test_beat_has_a_health_check_that_reads_its_heartbeat():
+    from app.tasks.beat import ROUND_SECONDS
+
+    beat = compose()["services"]["celery-beat"]
+    path = re.search(r"--schedule[= ](\S+)", beat["command"]).group(1)
+    check = beat["healthcheck"]["test"][1]
+    assert f"{path}.alive" in check
+    assert int(re.search(r"-lt (\d+)", check).group(1)) >= 3 * ROUND_SECONDS
+
+
 def test_migrations_run_before_the_app_starts():
     services = compose()["services"]
     migrate = services["migrate"]

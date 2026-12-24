@@ -33,7 +33,7 @@ os.environ.update(
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
@@ -47,6 +47,16 @@ def _jsonb_as_json(_type, _compiler, **_kw):
     return "JSON"
 
 
+def _do_not_wait_for_the_disk(engine):
+    """Test databases need not survive a power cut. This makes the tests much faster."""
+
+    @event.listens_for(engine, "connect")
+    def set_pragma(connection, _record):
+        cursor = connection.cursor()
+        cursor.execute("PRAGMA synchronous=OFF")
+        cursor.close()
+
+
 @pytest.fixture
 def engine(monkeypatch, tmp_path):
     """A fresh SQLite database, used by the tasks, the agent and the API."""
@@ -56,6 +66,7 @@ def engine(monkeypatch, tmp_path):
     test_engine = create_engine(
         f"sqlite:///{(tmp_path / 'test.db').as_posix()}", poolclass=NullPool
     )
+    _do_not_wait_for_the_disk(test_engine)
     Base.metadata.create_all(test_engine)
     monkeypatch.setattr(sync_db, "engine", test_engine)
     yield test_engine
@@ -88,6 +99,7 @@ def client(engine, redis):
     async_engine = create_async_engine(
         str(engine.url).replace("sqlite:", "sqlite+aiosqlite:"), poolclass=NullPool
     )
+    _do_not_wait_for_the_disk(async_engine.sync_engine)
     make_session = async_sessionmaker(async_engine, expire_on_commit=False)
 
     async def test_db():

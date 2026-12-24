@@ -115,9 +115,15 @@ services:
   celery-beat:
     <<: *app
     command: celery -A app.tasks.celery_app beat --loglevel=info --schedule /var/lib/celerybeat/schedule
-    # No reliable check exists. If the process ends, Docker starts it again.
+    # Beat touches this file every 30 seconds, see app/tasks/beat.py. Docker only
+    # reports "unhealthy"; it starts beat again by itself only if the process ends.
     healthcheck:
-      disable: true
+      test: ["CMD-SHELL", "test $$(( $$(date +%s) - $$(stat -c %Y /var/lib/celerybeat/schedule.alive) )) -lt 120"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      start_interval: 2s
+      retries: 2
     volumes:
       - celery_beat_data:/var/lib/celerybeat
 

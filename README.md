@@ -134,6 +134,7 @@ agri-advisory/
 │   │   └── whatsapp.py            # Sends messages, reads webhooks
 │   ├── tasks/
 │   │   ├── celery_app.py          # Celery and Beat settings
+│   │   ├── beat.py                # The scheduler and its sign of life
 │   │   ├── advisory_tasks.py      # Answers messages, cleans up
 │   │   └── report_tasks.py        # Weekly reports
 │   ├── models/                    # Database tables
@@ -188,6 +189,7 @@ On the first start, skip the `stop`, `pg_dump` and `cp` lines.
 
 - `GET /health` says the process is up. `GET /ready` also checks Postgres and Redis and answers 200 or 503. Point your uptime monitor at `/ready`; the reason for a 503 is in the API's log.
 - **Behind a proxy**, set `TRUSTED_PROXIES`, or all callers share one rate limit. Requests from a proxy on the same machine reach the container from Docker's gateway address: `docker network inspect agri-advisor-ai_default --format '{{(index .IPAM.Config 0).Gateway}}'`. Check it again if the network is made again.
+- `docker compose ps` shows the health of every service. Beat is `unhealthy` when it has stopped scheduling for 2 minutes; start it again with `docker compose restart celery-beat`.
 - `docker compose down` keeps the data. `docker compose down --volumes` deletes the database.
 - `bash scripts/check_stack.sh` builds the image and tests the whole stack on a copy with its own data. CI does the same.
 
@@ -239,7 +241,7 @@ uv run python -m app.add_admin
 
 After that, an admin creates other accounts with `POST /auth/register`.
 
-**Manage a user.** Each command ends the user's sessions at once:
+**Manage a user.** Admins can also disable and enable accounts through the API. Each command ends the user's sessions at once:
 
 ```bash
 uv run python -m app.manage_user disable worker@example.com
@@ -373,6 +375,9 @@ Phone numbers may be sent in any common form (`+92 300-123 4567`, `03001234567`)
 | `POST` | `/auth/login` | Public | Login, get JWT token |
 | `GET` | `/auth/me` | JWT | Get current user |
 | `POST` | `/auth/logout` | JWT | End every session of this user, on all devices |
+| `GET` | `/auth/users` | Admin | Every account, paginated |
+| `POST` | `/auth/users/{id}/disable` | Admin | Disable a user and end their sessions at once. Not yourself |
+| `POST` | `/auth/users/{id}/enable` | Admin | Let a user log in again |
 | `POST` | `/farmers/` | Portal | Register a farmer |
 | `GET` | `/farmers/check` | Portal | Check if a phone number is registered |
 | `GET` | `/farmers/{phone}` | Extension Worker | Get farmer by phone number |

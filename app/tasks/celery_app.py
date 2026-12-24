@@ -4,6 +4,7 @@ from celery import Celery, signals
 from celery.schedules import crontab
 from app.core import errors, logs
 from app.core.config import settings
+from app.tasks.beat import ROUND_SECONDS
 
 celery_app = Celery(
     "agri_advisory",
@@ -48,6 +49,10 @@ celery_app.conf.update(
             "schedule": crontab(hour=3, minute=0),  # 3:00 AM Karachi, low traffic
         },
     },
+
+    # Also writes the file for beat's health check, see app/tasks/beat.py.
+    beat_scheduler="app.tasks.beat:HeartbeatScheduler",
+    beat_max_loop_interval=ROUND_SECONDS,
 
     task_soft_time_limit=60,
     task_time_limit=90,
