@@ -13,7 +13,7 @@ from app.core import counters, sync_db
 from app.core.config import settings
 from app.core.logs import mask_phone, message_ref
 from app.core.time import utcnow
-from app.services import locks, usage
+from app.services import contacts, locks, usage
 from app.services.whatsapp import send_whatsapp_sync
 from app.tasks.celery_app import celery_app
 
@@ -253,7 +253,7 @@ def _save(job: _Job, **values) -> bool:
     return bool(changed)
 
 
-def _reached_limit(job: _Job) -> tuple[usage.Limit, int] | None:
+def _reached_limit(job: _Job, needs_gemini: bool) -> tuple[usage.Limit, int] | None:
     """
     The limit that stops this message, and the seconds until it ends.
 
@@ -269,7 +269,7 @@ def _reached_limit(job: _Job) -> tuple[usage.Limit, int] | None:
         seconds = max(1, redis_client.ttl(key))
     if count > settings.PHONE_MESSAGES_PER_HOUR:
         return usage.Limit.hourly, seconds
-    if job.kind in AGENT_KINDS:
+    if needs_gemini:
         now = _now()
         limit = usage.daily_limit(redis_client, job.phone, "whatsapp", now)
         if limit is not None:
@@ -289,9 +289,15 @@ def _prepare_reply(job: _Job) -> tuple[str, int | None] | None:
 
     agent_attempts = job.agent_attempts
     error = None
+    command = contacts.command_in(job.text) if job.kind == "text" else None
 
     try:
-        reached = _reached_limit(job)
+        if command:
+            # Before the limits: stopping the reports must always work.
+            contacts.carry_out(command, job.phone, job.message_id)
+        reached = _reached_limit(
+            job, needs_gemini=job.kind in AGENT_KINDS and command is None
+        )
         if reached is not None:
             limit, seconds = reached
             if job.kind == "location":
@@ -313,10 +319,15 @@ def _prepare_reply(job: _Job) -> tuple[str, int | None] | None:
                 return ("done" if saved else "lost"), None
             reply_kind, reply_text = "notice", usage.NOTICES[limit]
         elif job.kind not in AGENT_KINDS:
-            reply_kind, reply_text = "notice", UNSUPPORTED_REPLY
+            reply_kind = "notice"
+            reply_text = contacts.with_notice(job.phone, UNSUPPORTED_REPLY)
+        elif command:
+            reply_kind = "notice"
+            reply_text = contacts.with_notice(job.phone, contacts.REPLIES[command])
         else:
             agent_attempts += 1
-            reply_kind, reply_text = "answer", _run_agent(job)
+            reply_kind = "answer"
+            reply_text = contacts.with_notice(job.phone, _run_agent(job))
     except Exception as exc:
         agent_attempts = job.agent_attempts + 1
         error = f"agent failed: {exc!r}"[:1000]
@@ -371,6 +382,7 @@ def _send_reply(job: _Job) -> tuple[str, int | None]:
             reply_sent_at=_now(),
             reply_wamid=result.message_id,
         )
+        contacts.note_sent(job.phone, job.reply_text)
         return "done", None
 
     error = f"not sent: {result.error}"[:1000]

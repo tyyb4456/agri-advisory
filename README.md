@@ -23,6 +23,7 @@ What it does **not** do:
 - [Environment Variables](#environment-variables)
 - [API Reference](#api-reference)
 - [WhatsApp Webhook Setup](#whatsapp-webhook-setup)
+- [Weekly Reports](#weekly-reports)
 - [Approved Doses](#approved-doses)
 - [Cost and Speed](#cost-and-speed)
 - [Tests](#tests)
@@ -54,7 +55,7 @@ Celery Beat
   └── every Sunday:     generate_weekly_farmer_reports (8:00 in Pakistan)
 ```
 
-Most weekly reports are refused by WhatsApp today: outside 24 hours after a farmer's last message, Meta only accepts approved templates, and there is none yet.
+Weekly reports go only to farmers who asked for them, see [Weekly Reports](#weekly-reports).
 
 ---
 
@@ -69,6 +70,8 @@ One farmer's messages are answered one at a time, in the order they were written
 - **Location:** always saved on the farmer's field. If they are not registered yet, it is used when they register.
 - **New farmer:** the agent asks for name, district and crop in the chat and saves the profile.
 - **Farmer text is data:** names, villages and messages are sent to the model as JSON values, never as part of its instructions.
+- **Privacy notice:** the first reply to each number ends with a short text: this is an AI service, what is saved, and how to have data deleted. It is in `app/services/contacts.py`; raise `NOTICE_VERSION` when you change it.
+- **Commands:** a message that is only `REPORT ON`, `REPORT OFF` (or `STOP`) or `DELETE DATA`, also in Urdu, is handled in code without Gemini. `DELETE DATA` opens a case for the staff and deletes nothing by itself.
 - **Temporary errors** are tried again, up to 4 times. Then the farmer gets an apology.
 
 The last 20 exchanges with each phone number are kept in Redis for 7 days.
@@ -136,6 +139,7 @@ agri-advisory/
 │   │   │   ├── profile.py         # Profile and location in the database
 │   │   │   ├── memory.py          # Chat history in Redis
 │   │   │   └── metrics.py         # Calls, tokens and time
+│   │   ├── contacts.py            # Privacy notice and commands
 │   │   ├── escalation.py          # Opens those cases
 │   │   ├── media.py               # Safe download of WhatsApp photos
 │   │   ├── images.py              # Checks that a file is a photo
@@ -316,6 +320,10 @@ WHATSAPP_PHONE_NUMBER_ID=your-phone-number-id
 WHATSAPP_VERIFY_TOKEN=any-long-random-value
 WHATSAPP_APP_SECRET=your-meta-app-secret   # without it, every incoming message is rejected
 
+# Optional: the approved template for weekly reports. Blank: no template is sent.
+WHATSAPP_REPORT_TEMPLATE=
+WHATSAPP_REPORT_TEMPLATE_LANGUAGE=ur
+
 # ── Docker Compose (required by docker-compose.yml) ───────────
 # Compose sets DATABASE_URL, REDIS_URL and ENVIRONMENT for its own containers.
 # The ports below are only open with docker-compose.dev.yml.
@@ -457,6 +465,19 @@ Then in the Meta Developer Console:
 2. Set the Webhook URL to: `https://<your-ngrok-id>.ngrok.io/api/v1/webhooks/webhook`
 3. Set the Verify Token to the value of `WHATSAPP_VERIFY_TOKEN` in your `.env`
 4. Subscribe to the `messages` webhook field
+
+---
+
+## Weekly Reports
+
+A farmer gets a report only after sending `REPORT ON` (or رپورٹ شروع). Outside 24 hours after a farmer's last message, Meta accepts only approved templates:
+
+- **Without a template**, only farmers who wrote in the last 24 hours get the report, as a normal message.
+- **With a template**, everybody who asked gets it. Make it in WhatsApp Manager with exactly three variables in the body: `{{1}}` name, `{{2}}` number of fields, `{{3}}` questions answered this week. For example:
+
+  > السلام علیکم {{1}}! آپ کی ہفتہ وار رپورٹ: رجسٹرڈ کھیت: {{2}}، اس ہفتے جواب دیے گئے سوالات: {{3}}۔ فصل کی تصویر یا سوال یہاں بھیجیں۔ رپورٹ بند کرنے کے لیے "رپورٹ بند" لکھیں۔
+
+  After Meta's approval, put its name and language in `WHATSAPP_REPORT_TEMPLATE` and `WHATSAPP_REPORT_TEMPLATE_LANGUAGE` and restart. Meta may put it in the marketing category, which costs more.
 
 ---
 

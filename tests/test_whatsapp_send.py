@@ -15,7 +15,7 @@ from app.models.field import Field
 from app.services import whatsapp
 from app.services.whatsapp import SendResult
 from app.tasks import report_tasks
-from fakes import FakeRedis
+from fakes import FakeRedis, wants_reports
 
 ROOT = Path(__file__).resolve().parent.parent
 PHONE = "+923001234567"
@@ -122,6 +122,7 @@ def farmer_id(engine, monkeypatch):
         db.flush()
         db.add(Field(farmer_phone=PHONE, name="North", crop_type="wheat",
                      latitude=31.5, longitude=74.3))
+        wants_reports(db, PHONE)
         db.commit()
         return str(farmer.id)
 

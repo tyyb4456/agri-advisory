@@ -27,8 +27,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.dependencies import get_db
 from app.core.config import settings
 from app.core.logs import mask_phone, message_ref
+from app.core.time import utcnow
+from app.models.contact import Contact
 from app.models.whatsapp_message import MessageStatus, WhatsAppMessage
-from app.services.whatsapp import extract_failed_deliveries, extract_messages
+from app.schemas.types import normalize_phone
+from app.services.whatsapp import (
+    STOPPED_MARKETING,
+    extract_failed_deliveries,
+    extract_messages,
+)
 from app.tasks.advisory_tasks import process_farmer_messages
 
 logger = logging.getLogger(__name__)
@@ -175,6 +182,13 @@ async def _record_failed_deliveries(payload, db: AsyncSession):
                     error=f"delivery failed: {failure['error']}",
                 )
             )
+            if STOPPED_MARKETING in failure["codes"]:
+                # The same as REPORT OFF.
+                await db.execute(
+                    update(Contact)
+                    .where(Contact.phone == normalize_phone(str(failure["recipient"])))
+                    .values(weekly_report=False, weekly_report_at=utcnow())
+                )
             await db.commit()
         except Exception:
             # Only bookkeeping: never make Meta resend the payload for it.

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -24,6 +25,9 @@ _transport: httpx.AsyncBaseTransport | None = None
 # or a bad token, will fail again.
 TEMPORARY_ERROR_CODES = {1, 2, 4, 80007, 130429, 131000, 131016, 131056}
 
+# The person told WhatsApp that they want no more marketing messages from us.
+STOPPED_MARKETING = 131050
+
 # Not questions, so they get no reply at all.
 IGNORED_TYPES = {"reaction", "system"}
 
@@ -38,11 +42,36 @@ class SendResult:
     message_id: str | None = None   # Meta's id for the message, when accepted
     temporary: bool = False         # worth trying again later
     error: str | None = None
+    code: int | None = None         # Meta's error code
 
 
-async def send_whatsapp_message(to: str, text: str) -> SendResult:
+@dataclass(frozen=True)
+class Template:
+    """An approved message template, the only thing Meta accepts after 24 hours."""
+
+    name: str
+    language: str
+    values: tuple[str, ...] = ()      # {{1}}, {{2}}, ... in the body
+
+    def payload(self) -> dict:
+        # Meta refuses line breaks, tabs, long gaps and empty values.
+        values = [re.sub(r"\s+", " ", value).strip() or "-" for value in self.values]
+        components = []
+        if values:
+            components.append({
+                "type": "body",
+                "parameters": [{"type": "text", "text": value} for value in values],
+            })
+        return {
+            "name": self.name,
+            "language": {"code": self.language},
+            "components": components,
+        }
+
+
+async def send_whatsapp_message(to: str, message: str | Template) -> SendResult:
     """
-    Send a text message. 'to' is in international format, e.g. +923001234567.
+    Send a text or a template. 'to' is in international format, e.g. +923001234567.
 
     "Accepted" only means Meta took the message. A later delivery failure, for
     example outside the 24-hour window, arrives as a status webhook.
@@ -53,9 +82,11 @@ async def send_whatsapp_message(to: str, text: str) -> SendResult:
     payload = {
         "messaging_product": "whatsapp",
         "to": to.replace("+", ""),   # Meta wants no + prefix
-        "type": "text",
-        "text": {"body": text[:4096]},
     }
+    if isinstance(message, Template):
+        payload |= {"type": "template", "template": message.payload()}
+    else:
+        payload |= {"type": "text", "text": {"body": message[:4096]}}
     url = f"{GRAPH_URL}/{settings.WHATSAPP_PHONE_NUMBER_ID}/messages"
     headers = {"Authorization": f"Bearer {settings.WHATSAPP_TOKEN}"}
 
@@ -93,15 +124,15 @@ def _error_result(response: httpx.Response) -> SendResult:
     detail = f"HTTP {response.status_code}"
     if code is not None:
         detail += f", code {code}"
-    return SendResult(ok=False, temporary=temporary, error=f"{detail}: {message}")
+    return SendResult(ok=False, temporary=temporary, error=f"{detail}: {message}", code=code)
 
 
-def send_whatsapp_sync(to: str, text: str) -> SendResult:
+def send_whatsapp_sync(to: str, message: str | Template) -> SendResult:
     """
     The one way Celery tasks send WhatsApp messages. Never raises; logs the result.
     """
     try:
-        result = asyncio.run(send_whatsapp_message(to, text))
+        result = asyncio.run(send_whatsapp_message(to, message))
     except Exception as exc:   # includes Celery's soft time limit
         result = SendResult(ok=False, temporary=True, error=f"send crashed: {exc!r}")
 
@@ -242,5 +273,6 @@ def extract_failed_deliveries(payload) -> list[dict]:
                 "message_id": status.get("id"),
                 "recipient":  status.get("recipient_id"),
                 "error":      errors,
+                "codes":      {error.get("code") for error in _items(status, "errors")},
             })
     return failures

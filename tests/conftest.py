@@ -26,6 +26,8 @@ os.environ.update(
     WHATSAPP_VERIFY_TOKEN="test-verify",
     WHATSAPP_APP_SECRET="test-app-secret",
     FARMER_PORTAL_ENABLED="false",
+    WHATSAPP_REPORT_TEMPLATE="",
+    WHATSAPP_REPORT_TEMPLATE_LANGUAGE="ur",
     APPROVED_DOSES_ENABLED="false",
     SENTRY_DSN="",
     LANGSMITH_TRACING="false",
@@ -89,6 +91,14 @@ def worker_redis(monkeypatch):
     monkeypatch.setattr(advisory_tasks, "redis_client", fake)
     monkeypatch.setattr(memory, "redis_client", fake)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def no_privacy_notice(monkeypatch):
+    """Most tests compare whole replies. test_contacts.py switches the notice on."""
+    from app.services import contacts
+
+    monkeypatch.setattr(contacts, "NOTICE_VERSION", 0)
 
 
 @pytest.fixture

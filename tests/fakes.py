@@ -304,3 +304,21 @@ class FakeGemini:
         """The JSON the agent got as the last message from the farmer."""
         human = [m for m in self.agent_calls[-1] if m.type == "human"]
         return json.loads(human[-1].content)
+
+
+# ── Phase 8 helpers ───────────────────────────────────────────
+
+def wants_reports(db, phone, wrote_hours_ago=1):
+    """This farmer asked for weekly reports and wrote to us lately."""
+    from datetime import timedelta
+
+    from app.core.time import utcnow
+    from app.models.contact import Contact
+    from app.models.whatsapp_message import MessageStatus, WhatsAppMessage
+
+    db.add(Contact(phone=phone, weekly_report=True, weekly_report_at=utcnow()))
+    if wrote_hours_ago is not None:
+        db.add(WhatsAppMessage(
+            message_id=f"wamid.old{phone}", phone=phone, kind="text", text="hi",
+            sent_at=utcnow() - timedelta(hours=wrote_hours_ago), status=MessageStatus.answered,
+        ))

@@ -27,7 +27,7 @@ from app.services import satellite
 from app.services.agent import runner
 from app.services.whatsapp import SendResult
 from app.tasks import advisory_tasks, report_tasks
-from fakes import FakeQueue, FakeRedis, post_signed, whatsapp_payload
+from fakes import FakeQueue, FakeRedis, post_signed, wants_reports, whatsapp_payload
 
 ROOT = Path(__file__).resolve().parent.parent
 PHONE = "+923001234567"
@@ -125,6 +125,7 @@ def test_the_weekly_report(engine, monkeypatch, logs, result):
     with Session(engine) as db:
         farmer = Farmer(phone_number=PHONE, name="Test")
         db.add_all([farmer, Field(farmer_phone=PHONE, name="North", crop_type="wheat")])
+        wants_reports(db, PHONE)
         db.commit()
         farmer_id = str(farmer.id)
     report_tasks.send_farmer_report.apply(args=[farmer_id, "2026-W51"])

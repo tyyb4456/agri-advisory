@@ -5,19 +5,24 @@ import uuid
 from datetime import timedelta
 
 import redis as redis_lib
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from app.core import sync_db
 from app.core.config import settings
 from app.core.logs import mask_phone, message_ref
 from app.core.time import PAKISTAN_TIME, in_pakistan, utcnow  # noqa: F401 (PAKISTAN_TIME for tests)
-from app.services.whatsapp import send_whatsapp_sync
+from app.services import contacts
+from app.services.whatsapp import STOPPED_MARKETING, Template, send_whatsapp_sync
 from app.tasks.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
 
 
 redis_client = redis_lib.Redis.from_url(settings.REDIS_URL, decode_responses=True)
+
+# Meta takes a normal text only this long after the farmer's last message. A few
+# minutes less than 24 hours, because the report may wait in the queue.
+TEXT_WINDOW = timedelta(hours=23, minutes=45)
 
 # Longer than a week, so a key always outlives the week it belongs to.
 REPORT_KEY_TTL = 60 * 60 * 24 * 8
@@ -27,14 +32,17 @@ REPORT_KEY_TTL = 60 * 60 * 24 * 8
 def generate_weekly_farmer_reports(self):
     """
     Runs every Sunday at 8am Karachi time.
-    Queues one send_farmer_report task per active farmer.
+    Queues one send_farmer_report task per active farmer who asked for reports.
     """
     try:
+        from app.models.contact import Contact
         from app.models.farmer import Farmer
 
         with Session(sync_db.engine) as db:
             farmer_ids = db.execute(
-                select(Farmer.id).where(Farmer.is_active == True)
+                select(Farmer.id)
+                .join(Contact, Contact.phone == Farmer.phone_number)
+                .where(Farmer.is_active == True, Contact.weekly_report == True)
             ).scalars().all()
 
         # The week as farmers count it; the job runs on Sunday in Pakistan.
@@ -58,7 +66,11 @@ class TemporarySendError(RuntimeError):
 
 @celery_app.task(bind=True, max_retries=3)
 def send_farmer_report(self, farmer_id: str, week: str):
-    """Build and send one farmer's report, at most once per week."""
+    """
+    Build and send one farmer's report, at most once per week. It goes out as the
+    Meta template, or without one as a text to farmers who wrote in the last day.
+    """
+    from app.models.contact import Contact
     from app.models.farmer import Farmer
 
     key = f"report:weekly:{week}:{farmer_id}"
@@ -73,7 +85,19 @@ def send_farmer_report(self, farmer_id: str, week: str):
             if farmer is None or not farmer.is_active:
                 return {"status": "skipped"}
             phone  = farmer.phone_number
-            report = build_farmer_report(db, farmer)
+            contact = db.get(Contact, phone)
+            if contact is None or not contact.weekly_report:
+                return {"status": "skipped"}     # stopped since the job was queued
+            if settings.WHATSAPP_REPORT_TEMPLATE:
+                report = build_report_template(db, farmer)
+            elif _wrote_recently(db, phone):
+                report = build_farmer_report(db, farmer)
+            else:
+                logger.info(
+                    f"No weekly report for {mask_phone(phone)}: no template is set, and "
+                    f"the last message is over a day old"
+                )
+                return {"status": "no_template"}
 
         # Nothing worth reporting: no fields and no advisories this week
         if report is None:
@@ -85,8 +109,9 @@ def send_farmer_report(self, farmer_id: str, week: str):
             return {"status": "sent"}
         if result.temporary:
             raise TemporarySendError(result.error)
-        # Most reports outside the 24-hour window end here until Phase 8 adds an
-        # approved template. Retrying would fail the same way.
+        if result.code == STOPPED_MARKETING:
+            contacts.set_weekly_report(phone, False)
+        # Retrying would fail the same way.
         logger.warning(f"Weekly report NOT sent to {mask_phone(phone)}: {result.error}")
         return {"status": "not_sent", "error": result.error}
 
@@ -98,6 +123,45 @@ def send_farmer_report(self, farmer_id: str, week: str):
             except Exception as redis_exc:
                 logger.error(f"Could not release the report key of farmer {farmer_id}: {redis_exc}")
         raise self.retry(exc=exc, countdown=60 * (2 ** self.request.retries)) from exc
+
+
+def _wrote_recently(db: Session, phone: str) -> bool:
+    from app.models.whatsapp_message import WhatsAppMessage
+
+    last = db.scalar(
+        select(func.max(WhatsAppMessage.sent_at)).where(WhatsAppMessage.phone == phone)
+    )
+    return last is not None and last > utcnow() - TEXT_WINDOW
+
+
+def build_report_template(db: Session, farmer) -> Template | None:
+    """
+    The weekly report as template values: {{1}} name, {{2}} number of fields,
+    {{3}} questions answered this week. The text around them is approved by Meta;
+    the README has a proposal. None if there is nothing to report.
+    """
+    from app.models.advisory import AdvisoryRequest, AdvisoryStatus
+    from app.models.field import Field
+
+    fields = db.scalar(
+        select(func.count(Field.id)).where(
+            Field.farmer_phone == farmer.phone_number, Field.is_active == True
+        )
+    )
+    answered = db.scalar(
+        select(func.count(AdvisoryRequest.id)).where(
+            AdvisoryRequest.farmer_phone == farmer.phone_number,
+            AdvisoryRequest.created_at >= utcnow() - timedelta(days=7),
+            AdvisoryRequest.status == AdvisoryStatus.completed,
+        )
+    )
+    if not fields and not answered:
+        return None
+    return Template(
+        settings.WHATSAPP_REPORT_TEMPLATE,
+        settings.WHATSAPP_REPORT_TEMPLATE_LANGUAGE,
+        (farmer.name, str(fields), str(answered)),
+    )
 
 
 def build_farmer_report(db: Session, farmer) -> str | None:
@@ -185,6 +249,8 @@ def build_farmer_report(db: Session, farmer) -> str | None:
         "فصل کی تصویر بھیجیں — AI فوری تشخیص دے گا۔ 🌾\n"
         "Send a crop photo for instant AI diagnosis."
     )
+    lines.append("")
+    lines.append("رپورٹ بند کرنے کے لیے \"رپورٹ بند\" لکھیں۔ / To stop this report, send REPORT OFF.")
     lines.append("")
     lines.append("_Agri Advisory System — Punjab_")
 

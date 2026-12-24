@@ -67,6 +67,10 @@ class Settings(BaseSettings):
     WHATSAPP_VERIFY_TOKEN: str = ""
     # Meta app secret. Without it the webhook rejects every message.
     WHATSAPP_APP_SECRET: str = ""
+    # The approved Meta template for weekly reports. Blank: no template is sent, and
+    # only farmers who wrote in the last 24 hours get a report, as a normal text.
+    WHATSAPP_REPORT_TEMPLATE: str = ""
+    WHATSAPP_REPORT_TEMPLATE_LANGUAGE: str = "ur"
     # The farmer portal endpoints have no login: anyone who knows a phone number
     # can use them. Keep this off wherever the API can be reached by others.
     FARMER_PORTAL_ENABLED: bool = False
@@ -115,6 +119,22 @@ class Settings(BaseSettings):
         value = value.strip()
         if not re.fullmatch(r"gemini-[a-z0-9.-]+", value):
             raise ValueError("must be the name of a Gemini model, for example gemini-4-hydrogen")
+        return value
+
+    @field_validator("WHATSAPP_REPORT_TEMPLATE")
+    @classmethod
+    def _check_template(cls, value: str) -> str:
+        value = value.strip()
+        if value and not re.fullmatch(r"[a-z0-9_]{1,512}", value):
+            raise ValueError("must be the name of a Meta template: a-z, 0-9 and _")
+        return value
+
+    @field_validator("WHATSAPP_REPORT_TEMPLATE_LANGUAGE")
+    @classmethod
+    def _check_template_language(cls, value: str) -> str:
+        value = value.strip()
+        if not re.fullmatch(r"[a-z]{2,3}(_[A-Z]{2})?", value):
+            raise ValueError("must be a Meta language code, for example ur or en_US")
         return value
 
     @field_validator("SENTRY_DSN")

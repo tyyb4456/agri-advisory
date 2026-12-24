@@ -8,7 +8,7 @@ from app.models.farmer import Farmer
 from app.models.field import Field
 from app.services import satellite
 from app.tasks import report_tasks
-from fakes import FakeQueue
+from fakes import FakeQueue, wants_reports
 
 
 class FakeRedis:
@@ -68,6 +68,7 @@ def add_farmer(engine):
             db.add(Farmer(phone_number=phone, name="Test Farmer", is_active=is_active))
             db.flush()
             db.add(Field(farmer_phone=phone, **values))
+            wants_reports(db, phone)
             db.commit()
 
     return _add
