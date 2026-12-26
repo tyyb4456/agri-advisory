@@ -1,0 +1,107 @@
+<template>
+<style>
+@font-face{font-family:"Bricolage";src:url("assets/fonts/bricolage-grotesque-latin-800-normal.woff2");font-weight:800}
+@font-face{font-family:"Bricolage";src:url("assets/fonts/bricolage-grotesque-latin-500-normal.woff2");font-weight:500}
+@font-face{font-family:"Nastaliq";src:url("assets/fonts/noto-nastaliq-urdu-arabic-700-normal.woff2");font-weight:700}
+@font-face{font-family:"Nastaliq";src:url("assets/fonts/noto-nastaliq-urdu-arabic-500-normal.woff2");font-weight:500}
+
+#root{position:absolute;inset:0;overflow:hidden;font-family:"Bricolage",sans-serif;font-weight:500;color:#12301F}
+.ur{font-family:"Nastaliq",serif;direction:rtl;text-align:right}
+
+.bg{position:absolute;inset:0;background:#F4B92B}
+.glow{position:absolute;inset:0;background:radial-gradient(circle at 12% 0%,#FFE48A 0%,rgba(255,228,138,0) 55%);opacity:.3}
+.h{position:absolute;left:60px;top:262px;width:960px;font-weight:800;font-size:88px;line-height:1.04;letter-spacing:-.025em}
+.h span{display:inline-block}
+.row{position:absolute;height:112px;border-top:4px solid #12301F;padding-top:12px;font-size:30px;line-height:36px}
+.row b{display:block;font-weight:800;font-size:50px;line-height:56px;letter-spacing:-.02em}
+.panel{position:absolute;left:50px;top:620px;width:890px;height:1340px;border-radius:44px;background:#EFE7DB;overflow:hidden}
+.head{position:absolute;left:0;top:0;width:100%;height:110px;background:#12301F;color:#fff;z-index:5}
+.ava{position:absolute;left:32px;top:22px;width:72px;height:72px;border-radius:50%;background:#F4B92B;color:#12301F;font-weight:800;font-size:44px;line-height:70px;text-align:center}
+.nm{position:absolute;left:126px;top:18px;font-weight:800;font-size:36px;line-height:42px}
+.sub{position:absolute;left:126px;top:62px;font-size:28px;line-height:34px;color:#D5E4D8}
+.list{position:absolute;inset:0}
+.b{position:absolute;border-radius:26px;background:#fff}
+.out{background:#D9FDD3}
+#m1{right:24px;top:130px;width:528px;height:412px}
+#m1 .ur{position:absolute;right:26px;top:316px;font-size:38px;line-height:92px;font-weight:700;white-space:nowrap}
+#m2{left:24px;top:556px;width:742px;height:352px;font-size:31px;line-height:43px}
+#m2 .ur{position:absolute;right:30px;top:8px;width:680px;font-size:33px;line-height:76px;font-weight:500}
+#m2 .en{position:absolute;left:30px;top:172px;width:690px}
+#m2 b{font-weight:800}
+#ty{left:24px;top:556px;width:150px;height:78px}
+#ty i{position:absolute;top:29px;width:20px;height:20px;border-radius:50%;background:#6C7F71}
+#m3{right:24px;top:924px;width:560px;height:120px}
+#m3 .ur{position:absolute;right:28px;top:4px;font-size:40px;line-height:106px;font-weight:700;white-space:nowrap}
+#photo{position:absolute;left:0;top:0;width:1080px;height:1920px;overflow:hidden}
+#photo img{position:absolute;left:0;top:0;width:1080px;height:1920px}
+#lr{--r:-25%;-webkit-mask-image:radial-gradient(circle farthest-corner at 82% 30%,#000 var(--r),transparent calc(var(--r) + 24%));mask-image:radial-gradient(circle farthest-corner at 82% 30%,#000 var(--r),transparent calc(var(--r) + 24%))}
+#ask{position:absolute;left:50px;top:850px;width:890px;height:660px;border-radius:56px;background:#D9FDD3}
+#ask .ur{position:absolute;right:92px;top:26px;font-size:120px;line-height:236px;font-weight:700;white-space:nowrap}
+#ask .en{position:absolute;left:64px;bottom:44px;font-weight:800;font-size:58px;letter-spacing:-.02em}
+
+</style>
+<div id="root" data-composition-id="chat" data-width="1080" data-height="1920">
+
+<div class="bg"></div><div class="glow" data-layout-ignore></div>
+<div class="h" id="h1"><span>Farmers</span> <span>send</span> <span>a</span> <span>crop</span> <span>photo</span> <span>on</span> <span>WhatsApp.</span></div>
+<div class="h" id="h2"><span>An</span> <span>AI</span> <span>advisor</span> <span>answers</span> <span>in</span> <span>Urdu</span> <span>and</span> <span>English.</span></div>
+<div class="row" id="r1" style="top:476px;left:60px;width:330px"><em style="font-style:normal">Problem</em><b>Yellow rust</b></div>
+<div class="row" id="r2" style="top:476px;left:420px;width:280px"><em style="font-style:normal">Severity</em><b>Moderate</b></div>
+<div class="row" id="r3" style="top:476px;left:730px;width:210px"><em style="font-style:normal">Confidence</em><b>High</b></div>
+<div class="h" id="h3"><span>Then</span> <span>comes</span> <span>the</span> <span>risky</span> <span>question.</span></div>
+<div id="tr" style="position:absolute;left:62px;top:474px;white-space:nowrap;font-size:50px;line-height:1.2">“How much spray per acre for wheat?”</div>
+<div class="panel" id="panel" data-layout-allow-overflow>
+ <div class="list" id="list">
+  <div class="b out" id="m1"><div class="ur">میری گندم کو کیا ہوا ہے؟</div></div>
+  <div class="b" id="ty"><i style="left:29px"></i><i style="left:65px"></i><i style="left:101px"></i></div>
+  <div class="b" id="m2"><div class="ur">تشخیص: زرد کنگی۔ باقی کھیت کے پتے بھی دیکھیں۔ علاج: زنگ کے لیے پھپھوند کش دوا۔</div>
+  <div class="en"><b>Diagnosis:</b> yellow rust<br><b>Immediate action:</b> check leaves across the rest of the field<br><b>Treatment type:</b> a fungicide for rust</div></div>
+  <div class="b out" id="m3"><div class="ur">گندم پر کتنی دوا فی ایکڑ ڈالوں؟</div></div>
+ </div>
+ <div style="position:absolute;left:24px;top:950px;width:842px;height:88px;border-radius:44px;background:#fff"></div>
+ <div class="head"><div class="ava">Z</div><div class="nm">Zara</div><div class="sub">AI agricultural advisor</div></div>
+</div>
+<div id="photo" data-layout-allow-overflow><img id="lh" src="assets/leaf-healthy.jpg" alt=""><img id="lr" src="assets/leaf-rust.jpg" alt=""></div>
+<div id="ask"><div class="ur">میری گندم کو<br>کیا ہوا ہے؟</div><div class="en">What happened to my wheat?</div></div>
+
+</div>
+<script>
+(function(){
+const tl=gsap.timeline({paused:true});
+const words=(s,t)=>tl.fromTo(s+" span",{opacity:0,filter:"blur(7px)"},{opacity:1,filter:"blur(0px)",duration:.16,stagger:.07,ease:"power2.out"},t);
+const gone=(s,t)=>tl.to(s,{opacity:0,filter:"blur(8px)",duration:.18,ease:"power2.in"},t);
+
+const glow=[0.71, 0.53, 0.39, 0.34, 0.25, 0.34, 0.31, 0.34, 0.47, 0.45, 0.34, 0.36, 0.44, 0.44, 0.36, 0.42, 0.38, 0.31, 0.37, 0.5, 0.43, 0.34, 0.54, 0.46, 0.39, 0.37, 0.29, 0.32, 0.3, 0.34, 0.54, 0.41, 0.37, 0.4, 0.46, 0.45, 0.34, 0.46, 0.32, 0.3, 0.36, 0.51, 0.43, 0.54, 0.81, 0.63, 0.77, 0.73, 0.51, 0.79, 0.78, 0.58, 0.81, 0.63, 0.76, 0.84, 0.62, 0.75, 0.69, 0.65, 0.84, 0.72, 0.59, 0.81, 0.6, 0.7, 0.85, 0.62, 0.78, 0.73, 0.54]; glow.forEach((g,i)=>tl.to(".glow",{opacity:.15+.8*g,duration:.2,ease:"none"},i*.2));
+tl.set(["#h2","#h3"],{opacity:1},0);
+// hook: rust spreads along the leaf. beat-grid: starts 0.56
+tl.fromTo("#lr",{"--r":"-25%"},{"--r":"125%",duration:2.1,ease:"power1.inOut"},.35);
+tl.fromTo("#photo img",{scale:1.12},{scale:1,duration:3.2,ease:"power2.out"},0);
+tl.fromTo("#ask",{opacity:0,scale:.86,transformOrigin:"100% 100%"},{opacity:1,scale:1,duration:.34,ease:"power4.out"},.12);
+// 3.27 the photo becomes the chat message
+const K=500/1080, V=300, I=(1920-V/K)/2, L=50+890-24-528+14, T=620+130+14-I*K;
+const clip=(t,b,r1,r2)=>"inset("+t+"px 0px "+b+"px 0px round "+r1+"px "+r1+"px "+r2+"px "+r2+"px)";
+tl.fromTo("#panel",{y:1320},{y:0,duration:.55,ease:"expo.out"},3.3);
+tl.fromTo("#photo",{x:0,y:0,scale:1,clipPath:clip(0,0,0,0),transformOrigin:"0 0"},{x:L,y:T,scale:K,clipPath:clip(I,I,56,56),duration:.6,ease:"power3.inOut"},3.27);
+tl.to("#ask",{opacity:0,filter:"blur(8px)",duration:.16,ease:"power2.in"},3.15);
+words("#h1",3.86); gone("#h1",6.36);
+// typing, then the answer. beat-grid: 6.56
+tl.fromTo("#ty",{opacity:0},{opacity:1,duration:.12},4.91);
+for(let i=0;i<9;i++) tl.fromTo("#ty i:nth-child("+(i%3+1)+")",{y:0},{y:-9,duration:.09,yoyo:true,repeat:1,ease:"sine.inOut"},4.95+i*.17);
+tl.to("#ty",{opacity:0,duration:.08},6.5);
+tl.fromTo("#m2",{opacity:0,scale:.8,transformOrigin:"0% 0%"},{opacity:1,scale:1,duration:.4,ease:"power4.out"},6.56);
+words("#h2",6.62);
+// beat-grid: 7.64, 8.74, 9.29
+[["#r1",7.64],["#r2",8.19],["#r3",8.74]].forEach(([s,t])=>tl.fromTo(s,{clipPath:"inset(0% 100% 0% 0%)"},{clipPath:"inset(0% 0% 0% 0%)",duration:.4,ease:"power4.out"},t));
+gone("#h2",10.72); gone([".row"],10.72);
+// beat-locked: 10.93
+tl.to("#list",{y:-150,duration:.4,ease:"power3.out"},10.85);
+tl.to("#photo",{y:T-150,duration:.4,ease:"power3.out"},10.85);
+tl.to("#photo",{clipPath:clip(I+(730-614)/K,I,0,56),duration:.4,ease:"power3.out"},10.85);
+tl.fromTo("#m3",{opacity:0,scale:.8,transformOrigin:"100% 100%"},{opacity:1,scale:1,duration:.35,ease:"power4.out"},10.93);
+words("#h3",10.98);
+tl.fromTo("#tr",{opacity:0,filter:"blur(8px)"},{opacity:1,filter:"blur(0px)",duration:.2},11.3);
+
+window.__timelines["chat"]=tl;
+})();
+</script>
+</template>

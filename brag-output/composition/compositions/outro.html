@@ -1,0 +1,42 @@
+<template>
+<style>
+@font-face{font-family:"Bricolage";src:url("assets/fonts/bricolage-grotesque-latin-800-normal.woff2");font-weight:800}
+@font-face{font-family:"Bricolage";src:url("assets/fonts/bricolage-grotesque-latin-500-normal.woff2");font-weight:500}
+@font-face{font-family:"Nastaliq";src:url("assets/fonts/noto-nastaliq-urdu-arabic-700-normal.woff2");font-weight:700}
+@font-face{font-family:"Nastaliq";src:url("assets/fonts/noto-nastaliq-urdu-arabic-500-normal.woff2");font-weight:500}
+
+#root{position:absolute;inset:0;overflow:hidden;font-family:"Bricolage",sans-serif;font-weight:500;color:#12301F}
+.ur{font-family:"Nastaliq",serif;direction:rtl;text-align:right}
+
+#w{position:absolute;inset:0;background:#F4B92B}
+.glow{position:absolute;inset:0;background:radial-gradient(circle at 100% 0%,#FFE48A 0%,rgba(255,228,138,0) 60%);opacity:.3}
+#band{position:absolute;left:0;top:700px;width:1920px;height:380px;overflow:hidden}
+#band img{position:absolute;left:0;top:-330px;width:1920px;height:1080px}
+#n{position:absolute;left:92px;top:56px;white-space:nowrap;font-weight:800;font-size:318px;line-height:320px;letter-spacing:-.045em}
+#t{position:absolute;left:110px;top:440px;width:1500px;font-weight:500;font-size:74px;line-height:1.14;letter-spacing:-.015em}
+
+</style>
+<div id="root" data-composition-id="outro" data-width="1920" data-height="1080">
+
+<div id="w"><div class="glow" data-layout-ignore></div>
+<div id="n"><span>Agri</span> <span>Advisory</span></div>
+<div id="t">AI crop advice for smallholder farmers in Punjab, on WhatsApp.</div>
+<div id="band" data-layout-allow-overflow><img src="assets/leaf-healthy.jpg" alt=""></div></div>
+
+</div>
+<script>
+(function(){
+const tl=gsap.timeline({paused:true});
+const words=(s,t)=>tl.fromTo(s+" span",{opacity:0,filter:"blur(7px)"},{opacity:1,filter:"blur(0px)",duration:.16,stagger:.07,ease:"power2.out"},t);
+const gone=(s,t)=>tl.to(s,{opacity:0,filter:"blur(8px)",duration:.18,ease:"power2.in"},t);
+
+const glow=[1, 0.88, 0.51, 0.83, 0.65, 0.95, 1.0, 0.76, 1, 0.97, 0.93, 1, 0.96, 0.49, 0.7, 0.38, 0.55, 0.75, 0.67, 0.98]; glow.forEach((g,i)=>tl.to(".glow",{opacity:.15+.8*g,duration:.2,ease:"none"},i*.2));
+tl.fromTo("#w",{clipPath:"circle(0px at 860px 670px)"},{clipPath:"circle(1500px at 860px 670px)",duration:.45,ease:"power2.inOut"},0);
+tl.fromTo("#n span",{opacity:0,filter:"blur(10px)"},{opacity:1,filter:"blur(0px)",duration:.2,stagger:.12,ease:"power2.out"},.22);
+tl.fromTo("#t",{opacity:0,filter:"blur(8px)"},{opacity:1,filter:"blur(0px)",duration:.22},.62);
+tl.fromTo("#band",{clipPath:"inset(0% 100% 0% 0%)"},{clipPath:"inset(0% 0% 0% 0%)",duration:.9,ease:"expo.out"},.4);
+
+window.__timelines["outro"]=tl;
+})();
+</script>
+</template>
