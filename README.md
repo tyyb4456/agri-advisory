@@ -2,6 +2,14 @@
 
 The backend of an AI advisory service for smallholder farmers in Punjab. Farmers write on WhatsApp in Urdu or English, send crop photos and share their field's location. They get an answer about the problem and the general kind of treatment. Extension workers can read farmers, fields and advisories through a REST API.
 
+
+
+
+https://github.com/user-attachments/assets/171064b2-6683-45f7-a410-f00485cec3ce
+
+
+
+
 What it does **not** do:
 
 - It gives no product names, doses or mixing rates, unless an expert approved them (see [Approved Doses](#approved-doses); off and empty at the start). The agent sends those questions to the product label or an extension worker, and code checks every reply. No list of products is complete, so an unknown brand name can still pass.
